@@ -8,6 +8,9 @@ path, since each q-bin's curve_fit call is independent -- chunking is a
 scheduling change only.
 """
 
+import os
+import sys
+
 import numpy as np
 import pytest
 
@@ -205,6 +208,16 @@ def test_create_fit_pool_returns_usable_executor():
 
         assert fit_val.shape == (5, 2, 4)
         assert all(fl["success"] for fl in fit_line)
+    finally:
+        pool.shutdown()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="workers are spawned here, nothing is forked")
+def test_create_fit_pool_workers_are_not_forked_from_the_calling_process():
+    # a fork of a multi-threaded caller (the viewer) can leave the worker stuck on an inherited lock
+    pool = create_fit_pool(max_workers=1)
+    try:
+        assert pool.submit(os.getppid).result(timeout=60) != os.getpid()
     finally:
         pool.shutdown()
 

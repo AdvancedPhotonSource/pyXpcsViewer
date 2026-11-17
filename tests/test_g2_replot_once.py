@@ -41,17 +41,6 @@ def qapp():
     yield app
 
 
-@pytest.fixture(autouse=True)
-def no_fit_pool(monkeypatch):
-    """Every viewer window warms up a fit pool of ~32 forked worker processes.
-
-    Nothing here fits, and forking from the (multi-threaded) GUI process is what
-    occasionally leaves a worker stuck and the test run hanging at exit -- so
-    these tests go without the pool.
-    """
-    monkeypatch.setattr("pyxpcsviewer.gui.control.job_manager.create_fit_pool", lambda: None)
-
-
 @pytest.fixture
 def g2_window(qapp, tmp_path, monkeypatch):
     """A viewer on the G2 tab with three (fake) target files and a stubbed, counted G2 plot.

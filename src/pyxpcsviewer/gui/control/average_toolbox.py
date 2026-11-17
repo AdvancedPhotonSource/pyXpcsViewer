@@ -5,7 +5,7 @@ import os
 import time
 import traceback
 import uuid
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import as_completed
 from shutil import copyfile
 
 import numpy as np
@@ -18,6 +18,7 @@ from sklearn.cluster import (
 
 from pyxpcsviewer.core.fast_g2_averaging import fast_average_shared_memory
 from pyxpcsviewer.core.file_io.hdf_reader import get, put
+from pyxpcsviewer.core.process_pool import create_pool
 from pyxpcsviewer.core.xpcs_file import XpcsFile as XF
 from pyxpcsviewer.gui.model.list_model import ListDataModel
 
@@ -220,7 +221,7 @@ class AverageToolbox(QtCore.QRunnable):
     ):
         """Run the averaging operation on the dataset list using multiprocessing.
 
-        Uses ``ProcessPoolExecutor`` for parallel processing, applies G2 baseline
+        Uses a process pool for parallel processing, applies G2 baseline
         filtering, and emits progress/status signals.
 
         Args:
@@ -255,7 +256,7 @@ class AverageToolbox(QtCore.QRunnable):
 
         # Using ProcessPoolExecutor for parallel processing
         # max_workers=None means it will default to the number of CPUs
-        with ProcessPoolExecutor(max_workers=num_workers) as executor:
+        with create_pool(num_workers) as executor:
             # Submit tasks for each file
             futures = {
                 executor.submit(

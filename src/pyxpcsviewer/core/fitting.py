@@ -2,7 +2,6 @@
 # See LICENSE file for details
 import contextlib
 import logging
-import os
 import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -11,6 +10,8 @@ from typing import Any
 import numpy as np
 from scipy.optimize import curve_fit
 from sklearn import linear_model
+
+from .process_pool import create_pool, do_nothing, terminate_pool, worker_count
 
 logger = logging.getLogger(__name__)
 
@@ -25,10 +26,10 @@ logger = logging.getLogger(__name__)
 _MIN_CHUNK_SIZE = 4
 _MAX_CHUNKS_PER_FILE = 32
 
-# Size of the persistent, pre-warmed fit pool (see create_fit_pool()). No single
-# file's fit ever wants more workers than _MAX_CHUNKS_PER_FILE, so that's also a
-# sensible ceiling for a pool kept alive across many fit_g2_batch calls.
-_FIT_POOL_SIZE = min(_MAX_CHUNKS_PER_FILE, os.cpu_count() or 1)
+# How long create_fit_pool() waits for the first worker of a new pool to answer.
+# That takes about a second; the margin is for a worker that has to import
+# numpy/scipy from a slow disk.
+_WARM_UP_TIMEOUT_S = 120.0
 
 
 def single_exp(x: float | np.ndarray, tau: float, bkg: float, cts: float) -> float | np.ndarray:
@@ -347,28 +348,46 @@ def build_g2_fit_summary(
     return _assemble_fit_summary(fit_func, fit_val, t_el, q_val, q_range, t_range, bounds, fit_flag, fit_line, label)
 
 
-def _noop() -> None:
-    """Trivial picklable task used only to force a fresh pool's workers to fork now."""
-    return None
+def fit_pool_size() -> int:
+    """Return how many fit workers this machine can carry right now.
+
+    No single file's fit wants more workers than ``_MAX_CHUNKS_PER_FILE``, so
+    that is the ceiling; below it the count follows the CPU cores and memory
+    actually available (see :func:`~.process_pool.worker_count`).
+    """
+    return worker_count(_MAX_CHUNKS_PER_FILE)
 
 
-def create_fit_pool() -> ProcessPoolExecutor:
+def create_fit_pool(max_workers: int | None = None) -> ProcessPoolExecutor:
     """Create and warm a persistent process pool for repeated ``fit_g2_batch`` calls.
 
-    A ``ProcessPoolExecutor`` forks all of its ``max_workers`` processes on the
-    first task submitted to it (verified: not incrementally as tasks arrive) --
-    submitting one no-op task here forces that fork to happen immediately rather
-    than during the caller's first real fit. Creating and forking ~32 processes
-    measured 100-360ms in a loaded GUI process, so this call blocks; run it off
-    the GUI thread.
+    The pool comes from :func:`~.process_pool.create_pool`: its workers are
+    never forked from the caller. Such a pool starts a worker only when a task
+    needs one, so warming it up means starting the first worker (and, on Linux,
+    the fork server): about a second, spent importing the numerical libraries.
+    This call blocks for that long; run it off the GUI thread. The other
+    workers start when the first fit asks for them -- a few ms each on Linux,
+    about a second each where they are spawned.
+
+    Args:
+        max_workers: Upper bound on worker processes; defaults to
+            :func:`fit_pool_size`.
 
     Returns:
         A ready-to-use, already-warm ``ProcessPoolExecutor``. Caller owns its
         lifecycle (pass it to ``fit_g2_batch(..., executor=...)``, and call
-        ``.shutdown()`` on it when done).
+        :func:`~.process_pool.terminate_pool` on it when done).
+
+    Raises:
+        TimeoutError: The first worker did not answer in time. The pool is
+            terminated before this is raised.
     """
-    pool = ProcessPoolExecutor(max_workers=_FIT_POOL_SIZE)
-    pool.submit(_noop).result()
+    pool = create_pool(max_workers or fit_pool_size())
+    try:
+        pool.submit(do_nothing).result(timeout=_WARM_UP_TIMEOUT_S)
+    except BaseException:
+        terminate_pool(pool)
+        raise
     return pool
 
 
@@ -400,8 +419,9 @@ def fit_g2_batch(
         fit_func: Either ``"single"`` or ``"double"`` exponential model.
         q_range: Original Q-range filter, recorded for display only.
         t_range: Original time-range filter, recorded for display only.
-        max_workers: Forwarded to ``ProcessPoolExecutor`` (``None`` picks a default).
-            Ignored if *executor* is given.
+        max_workers: Number of worker processes to split the work for
+            (``None``: :func:`fit_pool_size`). With *executor* it only sets
+            how finely each file is chunked.
         progress_callback: Optional ``callable(done, total)`` invoked as each
             (file, bin-chunk) task completes — ``done``/``total`` count chunks,
             not files.
@@ -422,7 +442,7 @@ def fit_g2_batch(
 
     func, fit_flag, p0 = _resolve_fit_params(bounds, fit_flag, fit_func)
     num_args = len(fit_flag)
-    effective_workers = max_workers or os.cpu_count() or 1
+    effective_workers = max_workers or fit_pool_size()
 
     fit_x_per_file: list[np.ndarray] = []
     fit_val_per_file: list[np.ndarray] = []
@@ -455,16 +475,10 @@ def fit_g2_batch(
         logger.info("fit_g2_batch: %d file(s), 0 q-bins to fit, %.3fs", n_files, time.perf_counter() - start_time)
         return results
 
-    # ProcessPoolExecutor eagerly forks up to max_workers processes as soon as any
-    # task is submitted, regardless of how many tasks there actually are -- so an
-    # unspecified max_workers (-> os.cpu_count(), e.g. 128 on a big compute node)
-    # pays for dozens of needless forks when there are only a handful of chunks.
-    # This only matters for a pool created here; a pre-warmed *executor* passed
-    # in already has a fixed size and its workers are already forked.
+    # A pool created here never needs more workers than there are chunks. (A
+    # pre-warmed *executor* has its own size and starts workers as chunks arrive.)
     pool_workers = min(effective_workers, total_chunks)
-    pool_cm = (
-        contextlib.nullcontext(executor) if executor is not None else ProcessPoolExecutor(max_workers=pool_workers)
-    )
+    pool_cm = contextlib.nullcontext(executor) if executor is not None else create_pool(pool_workers)
     done_chunks = 0
     with pool_cm as pool:
         futures = {
