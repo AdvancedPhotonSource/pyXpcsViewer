@@ -89,22 +89,24 @@ def _process_single_file(fname, fields, avg_window, avg_qindex, avg_blmin, avg_b
         avg_blmax: Maximum allowed G2 baseline value.
 
     Returns:
-        Tuple of ``(data_dict, baseline_val, is_valid, original_fname)``.
+        Tuple of ``(data_dict, baseline_val, is_valid, original_fname, error)``.
+        ``error`` is ``None`` unless the file could not be read, so the caller
+        can tell a failed file from one rejected by the baseline check.
     """
     try:
         xf = get(fname, fields=fields, mode="alias", ret_type="dict")
         flag, val = validate_g2_baseline(xf["g2"], avg_window, avg_qindex, avg_blmin, avg_blmax)
         if flag:
             # If valid, return the data for averaging
-            return {key: xf[key] for key in fields}, val, True, fname
+            return {key: xf[key] for key in fields}, val, True, fname, None
         else:
             # If not valid, return None for data but still return baseline and validity
-            return None, val, False, fname
-    except Exception:
+            return None, val, False, fname, None
+    except Exception as e:
         traceback.print_exc()
         logger.error(f"unable to process file {fname}, skip")
         # Return None for data, baseline as 0.0, and False for validity on error
-        return None, 0.0, False, fname
+        return None, 0.0, False, fname, repr(e)
 
 
 class WorkerSignal(QObject):
@@ -165,7 +167,13 @@ class AverageToolbox(QtCore.QRunnable):
     @Slot()
     def run(self):
         """Entry point for the :class:`QRunnable` — dispatches to ``do_average_multiprocess``."""
-        self.do_average_multiprocess(*self.args, **self.kwargs)
+        try:
+            self.do_average_multiprocess(*self.args, **self.kwargs)
+        except Exception:
+            # every exit has to emit finished, otherwise the GUI stays on "Running..."
+            logger.exception(f"average job {self.jid} failed")
+            self.status = "failed"
+            self.signals.finished.emit(False)
 
     def setup(self, *args, **kwargs) -> None:
         """Store positional and keyword arguments for later execution via :meth:`run`.
@@ -279,7 +287,7 @@ class AverageToolbox(QtCore.QRunnable):
 
                 self.signals.progress.emit(curr_percentage)
                 try:
-                    data_from_file, baseline_val, is_valid, original_fname = future.result()
+                    data_from_file, baseline_val, is_valid, original_fname, error = future.result()
                     self.baseline[self.ptr] = baseline_val  # Store baseline for plotting
                     self.ptr += 1
                     self.signals.values.emit((self.jid, baseline_val))
@@ -293,8 +301,13 @@ class AverageToolbox(QtCore.QRunnable):
                                 final_averaged_data[key] = data_from_file[key].copy()
                             else:
                                 final_averaged_data[key] += data_from_file[key]
+                    elif error is not None:
+                        logger.warning(f"File {original_fname} failed processing: {error}")
                     else:
-                        logger.warning(f"File {original_fname} was invalid or failed processing.")
+                        logger.warning(
+                            f"File {original_fname} skipped: g2 baseline {baseline_val:.4f} "
+                            f"is outside [{avg_blmin}, {avg_blmax}]."
+                        )
 
                 except Exception as e:
                     logger.error(f"Error processing a file in multiprocessing: {e}")
@@ -307,9 +320,11 @@ class AverageToolbox(QtCore.QRunnable):
             self.signals.status.emit(f"{self.jid}: {self.status}")
             # self.model.layoutChanged.emit()
             self.signals.progress.emit(100)
-            logger.info(f"average job {self.jid} finished (no valid datasets)")
+            logger.warning(f"average job {self.jid} finished: none of the {tot_num} datasets was valid, nothing saved")
             if os.path.isfile(save_path):
                 os.remove(save_path)
+            # release the job slot, otherwise the GUI stays on "Running..." and refuses new jobs
+            self.signals.finished.emit(False)
             return {}  # Return an empty dict if no valid datasets
         else:
             logger.info(f"the valid dataset number is {num_valid_dsets} / {tot_num}")
@@ -368,7 +383,7 @@ class AverageToolbox(QtCore.QRunnable):
         self.signals.status.emit(f"{self.jid}: {self.status}")
         self.model.layoutChanged.emit()
         self.signals.progress.emit(100)
-        logger.info("average job %d finished", self.jid)
+        logger.info("average job %s finished", self.jid)
         self.signals.finished.emit(True)
         return final_averaged_data
 

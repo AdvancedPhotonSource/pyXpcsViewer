@@ -4,12 +4,14 @@
 
 The Average tab always asks for ``g2_partial``/``g2_partial_err`` alongside
 g2, but not every result file carries them. The worker has to drop the absent
-fields and average the rest.
+fields and average the rest, and when the g2 baseline check rejects every file
+it has to say so and still release the job slot.
 """
 
 import logging
 import os
 import shutil
+import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -79,3 +81,60 @@ def test_average_skips_absent_g2_partial(qapp, files_without_g2_partial, tmp_pat
         # averaging two identical files: g2 unchanged, error bar down by sqrt(2)
         np.testing.assert_allclose(f[KEYMAP["g2"]][()], g2, rtol=1e-6)
         np.testing.assert_allclose(f[KEYMAP["g2_err"]][()], g2_err / np.sqrt(2), rtol=1e-6)
+
+
+def test_average_reports_baseline_rejection_and_releases_job(qapp, files_without_g2_partial, tmp_path, caplog):
+    save_path = tmp_path / "Average_out.hdf"
+    # no g2 baseline falls in this window, so every file is rejected
+    with caplog.at_level(logging.INFO):
+        ret, finished = _run(files_without_g2_partial, save_path, avg_blmin=5.0, avg_blmax=6.0)
+
+    assert ret == {}
+    assert not save_path.exists()
+    # without this the Submit button stays on "Running..." and no new job can start
+    assert finished == [False]
+
+    rejections = [r.getMessage() for r in caplog.records if "g2 baseline" in r.getMessage()]
+    assert len(rejections) == len(files_without_g2_partial)
+    assert all("[5.0, 6.0]" in msg for msg in rejections)
+
+
+def test_run_releases_job_when_averaging_raises(qapp, files_without_g2_partial, tmp_path):
+    """A job that dies (here: none of the requested fields exist) must still emit ``finished``."""
+    worker = AverageToolbox(flist=files_without_g2_partial)
+    worker.setup(save_path=str(tmp_path / "Average_out.hdf"), fields=["g2_partial", "g2_partial_err"])
+    finished = []
+    worker.signals.finished.connect(finished.append)
+
+    worker.run()
+
+    assert finished == [False]
+
+
+def test_submit_button_recovers_when_every_file_is_rejected(qapp, files_without_g2_partial, tmp_path):
+    """Drive the real Submit path: the button must leave "Running..." and accept a second job."""
+    from pyxpcsviewer.gui.view.xpcs_viewer import XpcsViewer
+
+    window = XpcsViewer(path=str(tmp_path))
+    try:
+        window.avg_save_path.setText(str(tmp_path))
+        window.avg_save_name.setText("Average_out.hdf")
+        # a baseline window far below 1, so every file is rejected
+        window.avg_blmin.setValue(0.1)
+        window.avg_blmax.setValue(0.2)
+
+        for _ in range(2):
+            window.model.add_target([os.path.basename(x) for x in files_without_g2_partial])
+            window.submit_job()
+            assert window.btn_submit_job.text() == "Running..."
+
+            deadline = time.monotonic() + 30
+            while not window.btn_submit_job.isEnabled() and time.monotonic() < deadline:
+                qapp.processEvents()
+                time.sleep(0.01)
+
+            assert window.btn_submit_job.isEnabled(), "Submit button stuck after a job with no valid datasets"
+            assert window.btn_submit_job.text() == "Submit"
+            assert window.jobs.avg_worker is None
+    finally:
+        window.close()
