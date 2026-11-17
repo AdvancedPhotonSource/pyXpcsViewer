@@ -1155,25 +1155,34 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
         """Plot multitau G2 correlation curves with optional fitting overlay."""
         p = self.check_g2_number(tab="g2")
         bounds, fit_flag, fit_func = self.check_g2_fitting_number()
+        show_fit = self.g2_show_fit.isChecked()
+        q_auto = self.g2_qauto.isChecked()
+        t_auto = self.g2_tauto.isChecked()
 
+        # update_plot() replots when these kwargs differ from the last plot's.
+        # Every plot ends in init_g2(), which fills the auto q/t range (and, the
+        # first time, the tau bounds) back into the widgets -- so reading those
+        # widgets here while they have no effect would make each plot look like
+        # a change of its own inputs, and the next update_plot() would redraw
+        # an identical figure. Leave out what the plot is going to ignore.
         kwargs = {
             "num_col": self.sb_g2_column.value(),
             "offset": self.sb_g2_offset.value(),
-            "show_fit": self.g2_show_fit.isChecked(),
+            "show_fit": show_fit,
             "show_label": self.g2_show_label.isChecked(),
             "plot_type": self.g2_plot_type.currentText(),
-            "q_range": (p[0], p[1]),
-            "t_range": (p[2], p[3]),
+            "q_range": None if q_auto else (p[0], p[1]),
+            "t_range": None if t_auto else (p[2], p[3]),
             "y_range": (p[4], p[5]),
             "y_auto": self.g2_yauto.isChecked(),
-            "q_auto": self.g2_qauto.isChecked(),
-            "t_auto": self.g2_tauto.isChecked(),
+            "q_auto": q_auto,
+            "t_auto": t_auto,
             "rows": self.get_selected_rows(),
-            "bounds": bounds,
-            "fit_flag": fit_flag,
+            "bounds": bounds if show_fit else None,
+            "fit_flag": fit_flag if show_fit else None,
             "marker_size": self.g2_marker_size.value(),
             "subtract_baseline": self.g2_sub_baseline.isChecked(),
-            "fit_func": fit_func,
+            "fit_func": fit_func if show_fit else None,
             # 'label_size': self.sb_g2_label_size.value(),
         }
         if dryrun:
@@ -1188,11 +1197,9 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
 
         # fitting must run (and finish) before pg_plot can draw the overlay;
         # run it in the background so the GUI doesn't freeze on curve_fit
-        q_range = None if kwargs["q_auto"] else kwargs["q_range"]
-        t_range = None if kwargs["t_auto"] else kwargs["t_range"]
         worker = self.jobs.submit_g2_fit(
-            q_range=q_range,
-            t_range=t_range,
+            q_range=kwargs["q_range"],
+            t_range=kwargs["t_range"],
             bounds=kwargs["bounds"],
             fit_flag=kwargs["fit_flag"],
             fit_func=kwargs["fit_func"],
@@ -1225,18 +1232,21 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
     def plot_g2_stability(self, dryrun: bool = False):
         """Plot G2 stability (partial G2 vs time) curves for a single file."""
         p = self.check_g2_number(tab="g2_stability")
+        q_auto = self.g2_qauto_2.isChecked()
+        t_auto = self.g2_tauto_2.isChecked()
 
         kwargs = {
             "num_col": self.sb_g2_column_2.value(),
             "offset": self.sb_g2_offset_2.value(),
             "show_label": self.g2_show_label_2.isChecked(),
             "plot_type": self.g2_plot_type_2.currentText(),
-            "q_range": (p[0], p[1]),
-            "t_range": (p[2], p[3]),
+            # auto ranges are left out for the same reason as in plot_g2()
+            "q_range": None if q_auto else (p[0], p[1]),
+            "t_range": None if t_auto else (p[2], p[3]),
             "y_range": (p[4], p[5]),
             "y_auto": self.g2_yauto_2.isChecked(),
-            "q_auto": self.g2_qauto_2.isChecked(),
-            "t_auto": self.g2_tauto_2.isChecked(),
+            "q_auto": q_auto,
+            "t_auto": t_auto,
             "rows": self.get_selected_rows(),
             "marker_size": self.g2_marker_size_2.value(),
             "subtract_baseline": self.g2_sub_baseline_2.isChecked(),
