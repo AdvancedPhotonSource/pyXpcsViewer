@@ -5,6 +5,7 @@ import logging
 import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any
 
 import numpy as np
@@ -26,9 +27,12 @@ logger = logging.getLogger(__name__)
 _MIN_CHUNK_SIZE = 4
 _MAX_CHUNKS_PER_FILE = 32
 
-# How long create_fit_pool() waits for the first worker of a new pool to answer.
-# That takes about a second; the margin is for a worker that has to import
-# numpy/scipy from a slow disk.
+# fit_g2_batch gives up when not a single chunk finishes for this long. A chunk
+# is a fraction of a second of work, so only a stuck worker gets here. The time
+# is generous because a pool that is still starting its first worker (spawn:
+# importing numpy/scipy on a slow disk) finishes nothing either.
+_STALL_TIMEOUT_S = 60.0
+# the same, for the no-op task that warms up a new pool
 _WARM_UP_TIMEOUT_S = 120.0
 
 
@@ -401,6 +405,7 @@ def fit_g2_batch(
     max_workers: int | None = None,
     progress_callback=None,
     executor: ProcessPoolExecutor | None = None,
+    stall_timeout: float | None = _STALL_TIMEOUT_S,
 ) -> list[dict[str, Any] | None]:
     """Fit g2 data for multiple files in parallel using a flat process pool.
 
@@ -427,12 +432,18 @@ def fit_g2_batch(
             not files.
         executor: An already-created, already-warm ``ProcessPoolExecutor`` (see
             :func:`create_fit_pool`) to reuse instead of creating a fresh one.
-            When given, this function never shuts it down — the caller owns
-            its lifecycle.
+            When given, this function does not shut it down — the caller
+            owns its lifecycle — unless the fit stalls (see *stall_timeout*).
+        stall_timeout: Give up when no chunk at all finishes for this many
+            seconds (``None``: wait forever). A stuck worker cannot be told to
+            stop, so the pool's workers are then terminated -- also those of
+            *executor*, which is unusable afterwards
+            (:func:`~.process_pool.pool_is_usable`) -- and every file with an
+            unfinished chunk is returned as ``None``.
 
     Returns:
-        List of fit_summary dicts (``None`` for any file with a failed chunk),
-        in the same order as *file_inputs*.
+        List of fit_summary dicts (``None`` for any file with a failed or
+        unfinished chunk), in the same order as *file_inputs*.
     """
     start_time = time.perf_counter()
     n_files = len(file_inputs)
@@ -495,28 +506,51 @@ def fit_g2_batch(
             ): (file_idx, sl)
             for file_idx, sl in tasks
         }
-        for future in as_completed(futures):
-            file_idx, sl = futures[future]
+        pending = set(futures)
+        stalled = False
+        while pending and not stalled:
+            # as_completed() times its whole iteration, not the gap between two
+            # results, so a window that ends with chunks done is simply renewed
+            progressed = False
             try:
-                fit_line_chunk, fit_val_chunk = future.result()
-            except Exception:
-                logger.exception("g2 fit failed for file index %d, bins %s", file_idx, sl)
-                failed[file_idx] = True
-            else:
-                fit_val_per_file[file_idx][sl] = fit_val_chunk
-                fit_line_per_file[file_idx][sl] = fit_line_chunk
+                for future in as_completed(pending, timeout=stall_timeout):
+                    progressed = True
+                    pending.discard(future)
+                    file_idx, sl = futures[future]
+                    try:
+                        fit_line_chunk, fit_val_chunk = future.result()
+                    except Exception:
+                        logger.exception("g2 fit failed for file index %d, bins %s", file_idx, sl)
+                        failed[file_idx] = True
+                    else:
+                        fit_val_per_file[file_idx][sl] = fit_val_chunk
+                        fit_line_per_file[file_idx][sl] = fit_line_chunk
 
-            remaining[file_idx] -= 1
-            done_chunks += 1
-            if progress_callback is not None:
-                progress_callback(done_chunks, total_chunks)
+                    remaining[file_idx] -= 1
+                    done_chunks += 1
+                    if progress_callback is not None:
+                        progress_callback(done_chunks, total_chunks)
 
-            if remaining[file_idx] == 0:
-                q_val, t_el, _, _, label = file_inputs[file_idx]
-                results[file_idx] = None if failed[file_idx] else _assemble_fit_summary(
-                    fit_func, fit_val_per_file[file_idx], t_el, q_val, q_range, t_range,
-                    bounds, fit_flag, fit_line_per_file[file_idx], label,
-                )
+                    if remaining[file_idx] == 0:
+                        q_val, t_el, _, _, label = file_inputs[file_idx]
+                        results[file_idx] = None if failed[file_idx] else _assemble_fit_summary(
+                            fit_func, fit_val_per_file[file_idx], t_el, q_val, q_range, t_range,
+                            bounds, fit_flag, fit_line_per_file[file_idx], label,
+                        )
+            except FutureTimeoutError:
+                stalled = not progressed
+
+        if stalled:
+            # the workers make no progress and a stuck one cannot be told to stop
+            logger.error(
+                "g2 fit stalled: none of the %d unfinished q-bin chunks completed in %.0f s; "
+                "terminating the fit workers",
+                len(pending),
+                stall_timeout,
+            )
+            terminate_pool(pool)
+            for future in pending:
+                failed[futures[future][0]] = True
 
     n_failed = sum(failed)
     logger.info(
