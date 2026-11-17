@@ -92,6 +92,13 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
     and ``self.jobs`` (:class:`~pyxpcsviewer.gui.control.job_manager.JobManager`).
     """
 
+    # How long the target-list selection must stay unchanged before the plot
+    # follows it (see request_plot). The idle delay outlasts a key auto-repeat,
+    # so holding an arrow key replots once, at the end; the longer one applies
+    # while the mouse button is down on the list, i.e. during a drag-select.
+    REPLOT_DELAY_MS = 50
+    REPLOT_DELAY_HELD_MS = 300
+
     def __init__(self, path=None, label_style=None):
         """Initialize the main window, set up the viewer kernel and connect signals.
 
@@ -147,6 +154,13 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
         self._g2_debug_dialog: G2DebugDialog | None = None
         # guards the one-time selectionChanged wiring in update_box()
         self._target_selection_wired = False
+        # selection changes replot through this timer, not directly (see request_plot)
+        self._replot_timer = QtCore.QTimer(self)
+        self._replot_timer.setSingleShot(True)
+        self._replot_timer.timeout.connect(self._run_requested_plot)
+        self._target_mouse_down = False
+        self._target_viewport = self.list_view_target.viewport()
+        self._target_viewport.installEventFilter(self)
 
         if path is not None:
             self.start_wd = path
@@ -232,6 +246,7 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
 
     def closeEvent(self, event) -> None:
         """Release background resources (e.g. the pre-warmed fit process pool) on window close."""
+        self._replot_timer.stop()
         if self.jobs is not None:
             self.jobs.shutdown()
         super().closeEvent(event)
@@ -248,8 +263,40 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
         selected_row.sort()
         return selected_row
 
-    def update_plot(self):
+    def request_plot(self, *_args: Any) -> None:
+        """Schedule a replot for a change of the target-list selection.
+
+        Replots are synchronous and, with many files on the G2 tab, slow
+        enough that following every intermediate selection state froze the
+        GUI: a drag-select across 28 files replotted 28 times, and removing a
+        file replotted twice (once for the selection it clears). Restarting a
+        single-shot timer turns such a burst into one :meth:`update_plot`
+        call, made once the selection has settled.
+        """
+        held = self._target_mouse_down
+        self._replot_timer.start(self.REPLOT_DELAY_HELD_MS if held else self.REPLOT_DELAY_MS)
+
+    def _run_requested_plot(self) -> None:
+        """Timer slot for :meth:`request_plot`."""
+        self.update_plot()
+
+    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        """Track the mouse button on the target list, to tell a drag-select from a finished click."""
+        if watched is self._target_viewport:
+            etype = event.type()
+            if etype == QtCore.QEvent.Type.MouseButtonPress:
+                self._target_mouse_down = True
+            elif etype == QtCore.QEvent.Type.MouseButtonRelease:
+                self._target_mouse_down = False
+                if self._replot_timer.isActive():
+                    # the gesture is over; no need to wait out the drag delay
+                    self._replot_timer.start(0)
+        return super().eventFilter(watched, event)
+
+    def update_plot(self) -> None:
         """Update the current tab's plot using dry-run diff against recorded kwargs."""
+        # whatever a pending request_plot() was waiting to show is shown by this call
+        self._replot_timer.stop()
         idx = self.tabWidget.currentIndex()
         tab_name = tab_mapping[idx]
         if tab_name == "average":
@@ -1302,7 +1349,7 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
                 # when called again with the same ListDataModel instance, which
                 # self.model.target always is -- so wire this only once, here,
                 # rather than on every add_target()/reload.
-                self.list_view_target.selectionModel().selectionChanged.connect(self.update_plot)
+                self.list_view_target.selectionModel().selectionChanged.connect(self.request_plot)
                 self._target_selection_wired = True
             self.box_target.setTitle(f"Target: {len(file_list):5d}")
             # on macos, the target box doesn't seem to update; force it
