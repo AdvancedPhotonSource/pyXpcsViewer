@@ -188,10 +188,10 @@ class XpcsFile:
         Returns:
             ``True`` if the field is resolvable and present, else ``False``.
         """
+        # probe the dataset instead of reading it: an absent field is an answer, not an error
         try:
-            get(self.fname, [field], "alias", ftype="nexus")
-            return True
-        except (KeyError, ValueError):
+            return get_shape(self.fname, field, mode="alias", ftype="nexus") is not None
+        except KeyError:
             return False
 
     def load_data(self) -> dict:
