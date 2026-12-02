@@ -144,8 +144,8 @@ class PlotController:
         if xf_obj:
             g2map_hdl.setImage(xf_obj.get_offseted_g2(normalization).T)
             dqmap = xf_obj.get_cropped_qmap("dqmap")
-            qmap_hdl.setImage(dqmap)
             apply_zoom_limit(qmap_hdl, dqmap.shape)
+            qmap_hdl.setImage(dqmap)
 
             g2_hdl.clear()
             color = (0, 128, 255)
@@ -154,6 +154,11 @@ class PlotController:
             x = xf_obj.t_el
             y = xf_obj.g2[:, qbin]
             dy = xf_obj.g2_err[:, qbin]
+
+            # tau=0 (zero-lag) entries can't be shown on the log-scale time axis; drop
+            # them rather than feeding log10 a zero and getting -inf.
+            valid = x > 0
+            x, y, dy = x[valid], y[valid], dy[valid]
 
             line = pg.ErrorBarItem(x=np.log10(x), y=y, top=dy, bottom=dy, pen=pen)
             pen = pg.mkPen(color=color, width=1)
@@ -185,19 +190,21 @@ class PlotController:
         """
         xf_list = self.model.get_xf_list(rows=rows)
         if xf_list:
-            value = None
+            value, levels = None, None
             if target == "scattering":
                 value = np.log10(xf_list[0].saxs_2d + 1)
-                vmin, vmax = np.percentile(value, (2, 98))
-                hdl.setImage(value, levels=(vmin, vmax))
+                levels = tuple(np.percentile(value, (2, 98)))
             elif target == "dynamic_roi_map":
                 value = xf_list[0].dqmap
-                hdl.setImage(value)
             elif target == "static_roi_map":
                 value = xf_list[0].sqmap
-                hdl.setImage(value)
             if value is not None:
+                # zoom limit first so a larger map can auto-range fully
                 apply_zoom_limit(hdl, value.shape)
+                if levels is not None:
+                    hdl.setImage(value, levels=levels)
+                else:
+                    hdl.setImage(value)
             hdl.setColorMap(pg.colormap.getFromMatplotlib(cmap))
 
     def plot_tauq_pre(self, hdl=None, rows=None):
@@ -269,15 +276,19 @@ class PlotController:
         if xf_list:
             saxs_2d.plot(xf_list[0], *args, **kwargs)
 
-    def plot_saxs_1d(self, pg_hdl, mp_hdl, **kwargs):
+    def plot_saxs_1d(self, pg_hdl, mp_hdl, rows=None, **kwargs):
         """Delegate SAXS 1D plotting to :func:`.plot.saxs_1d.pg_plot`.
+
+        With no rows selected, all target files are overlaid. With one or more
+        rows selected, only those files are plotted.
 
         Args:
             pg_hdl: pyqtgraph plot handler (unused when only matplotlib is available).
             mp_hdl: Matplotlib plot handler widget.
+            rows: List of target indices; ``None``/empty plots all targets.
             **kwargs: Passed to ``saxs_1d.pg_plot``.
         """
-        xf_list = self.model.get_xf_list()
+        xf_list = self.model.get_xf_list(rows)
         if xf_list:
             saxs_1d.pg_plot(xf_list, mp_hdl, bkg_file=self.saxs1d_bkg_xf, **kwargs)
 
@@ -353,8 +364,8 @@ class PlotController:
         if vmin is not None and vmax is not None:
             G2_data = np.clip(G2_data, vmin, vmax)
 
-        hdl.setImage(G2_data, levels=(vmin, vmax))
         apply_zoom_limit(hdl, G2_data.shape)
+        hdl.setImage(G2_data, levels=(vmin, vmax))
         hdl.setColorMap(pg.colormap.getFromMatplotlib(cmap))
         return
 

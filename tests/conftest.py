@@ -6,8 +6,10 @@ The three files cover the three shapes a result file can take: Multitau-only,
 Twotime-only, and both -- see core.file_io.hdf_reader.get_analysis_type.
 """
 
+import time
 from pathlib import Path
 
+import psutil
 import pytest
 
 DATA_DIR = Path(__file__).parent / "data"
@@ -65,3 +67,21 @@ def both_xf(both_path):
     from pyxpcsviewer.core.xpcs_file import XpcsFile
 
     return XpcsFile(both_path)
+
+
+@pytest.fixture
+def process_ended():
+    """Return a function that waits for a process to end and reports whether it did."""
+
+    def _process_ended(pid: int, timeout: float = 10.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                    return True
+            except psutil.NoSuchProcess:
+                return True
+            time.sleep(0.05)
+        return False
+
+    return _process_ended

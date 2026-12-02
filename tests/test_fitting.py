@@ -8,6 +8,10 @@ path, since each q-bin's curve_fit call is independent -- chunking is a
 scheduling change only.
 """
 
+import os
+import sys
+import time
+
 import numpy as np
 import pytest
 
@@ -20,6 +24,7 @@ from pyxpcsviewer.core.fitting import (
     fit_g2_batch,
     fit_with_fixed,
 )
+from pyxpcsviewer.core.process_pool import pool_is_usable, terminate_pool
 
 BOUNDS_SINGLE = ([0.0, 1e-6, 0.5, 0.9], [1.0, 1.0, 1.5, 1.1])
 
@@ -40,6 +45,12 @@ def _raise_for_sentinel_sigma(base_func, x, y, sigma, bounds, fit_flag, fit_x, p
     """
     if np.all(sigma > 50):
         raise RuntimeError("synthetic worker failure")
+    return _REAL_FIT_WITH_FIXED(base_func, x, y, sigma, bounds, fit_flag, fit_x, p0)
+
+
+def _fit_slowly(base_func, x, y, sigma, bounds, fit_flag, fit_x, p0):
+    """Stand-in for fit_with_fixed that takes a while, then fits for real. Module-level so it pickles."""
+    time.sleep(0.3)
     return _REAL_FIT_WITH_FIXED(base_func, x, y, sigma, bounds, fit_flag, fit_x, p0)
 
 
@@ -209,6 +220,16 @@ def test_create_fit_pool_returns_usable_executor():
         pool.shutdown()
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="workers are spawned here, nothing is forked")
+def test_create_fit_pool_workers_are_not_forked_from_the_calling_process():
+    # a fork of a multi-threaded caller (the viewer) can leave the worker stuck on an inherited lock
+    pool = create_fit_pool(max_workers=1)
+    try:
+        assert pool.submit(os.getppid).result(timeout=60) != os.getpid()
+    finally:
+        pool.shutdown()
+
+
 def test_fit_g2_batch_with_external_executor_matches_default():
     file_input = _make_synthetic_file(n_bins=50)
     default_result = fit_g2_batch([file_input], BOUNDS_SINGLE, max_workers=2)[0]
@@ -224,3 +245,33 @@ def test_fit_g2_batch_with_external_executor_matches_default():
         assert pool.submit(_add_one, 1).result() == 2
     finally:
         pool.shutdown()
+
+
+def test_fit_g2_batch_gives_up_on_a_stuck_worker_and_ends_it(process_ended):
+    pool = create_fit_pool(max_workers=1)
+    try:
+        worker_pid = pool.submit(os.getpid).result(timeout=60)
+        pool.submit(time.sleep, 3600)  # the only worker never comes back
+        inputs = [_make_synthetic_file(n_bins=8, seed=n) for n in (1, 2)]
+
+        start = time.monotonic()
+        results = fit_g2_batch(inputs, BOUNDS_SINGLE, executor=pool, stall_timeout=1.0)
+
+        assert results == [None, None]
+        assert time.monotonic() - start < 30
+        # a stuck worker left alive would hold up the next fit and the interpreter's exit
+        assert process_ended(worker_pid)
+        assert not pool_is_usable(pool)
+    finally:
+        terminate_pool(pool)
+
+
+def test_fit_g2_batch_does_not_give_up_while_chunks_keep_finishing(monkeypatch):
+    # 8 one-chunk files at ~0.3 s each on one worker: longer in total than the
+    # stall timeout, but never that long without a finished chunk
+    monkeypatch.setattr(fitting_module, "fit_with_fixed", _fit_slowly)
+    inputs = [_make_synthetic_file(n_bins=4, seed=n) for n in range(8)]
+
+    results = fit_g2_batch(inputs, BOUNDS_SINGLE, max_workers=1, stall_timeout=1.5)
+
+    assert all(result is not None for result in results)

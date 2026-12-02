@@ -1,5 +1,7 @@
 # Copyright © UChicago Argonne LLC
 # See LICENSE file for details
+import weakref
+
 import numpy as np
 import pyqtgraph as pg
 
@@ -31,6 +33,34 @@ def smooth_data(fc, window: int = 1, sampling: int = 1) -> tuple[np.ndarray, np.
         x = x[::sampling]
 
     return x, y
+
+
+def _link_region_to_zoom(lr: pg.LinearRegionItem, tz: pg.PlotItem) -> None:
+    """Keep the selected region of the main plot and the zoom plot's x-range in sync.
+
+    Each handler is connected to a signal of an item it acts on. Holding those
+    items strongly would close a reference cycle through Qt's connection, which
+    the garbage collector cannot see -- every replot would then leak its plots
+    (and their data) for the rest of the session, and each leaked plot slows
+    down every later one. Hence the weak references.
+    """
+    lr_ref, tz_ref = weakref.ref(lr), weakref.ref(tz)
+
+    def update_plot() -> None:
+        """Update the zoom plot's x-range to match the linear-region selection."""
+        region, zoom = lr_ref(), tz_ref()
+        if region is not None and zoom is not None:
+            zoom.setXRange(*region.getRegion(), padding=0)
+
+    def update_region() -> None:
+        """Sync the linear-region selection when the zoom plot is panned."""
+        region, zoom = lr_ref(), tz_ref()
+        if region is not None and zoom is not None:
+            region.setRegion(zoom.getViewBox().viewRange()[0])
+
+    lr.sigRegionChanged.connect(update_plot)
+    tz.sigXRangeChanged.connect(update_region)
+    update_plot()
 
 
 def plot(xf_list, pg_hdl, enable_zoom=True, xlabel="Frame Index", **kwargs):
@@ -78,6 +108,7 @@ def plot(xf_list, pg_hdl, enable_zoom=True, xlabel="Frame Index", **kwargs):
         )
     t.setTitle(f"Intensity vs {xlabel}")
 
+    lr = None
     if enable_zoom:
         vmin = np.min(data[0][0])
         vmax = np.max(data[0][0])
@@ -103,19 +134,9 @@ def plot(xf_list, pg_hdl, enable_zoom=True, xlabel="Frame Index", **kwargs):
             name=xf_list[n].label,
         )
 
-    def update_plot():
-        """Update the zoom plot's x-range to match the linear-region selection."""
-        tz.setXRange(*lr.getRegion(), padding=0)
-
-    def update_region():
-        """Sync the linear-region selection when the zoom plot is panned."""
-        lr.setRegion(tz.getViewBox().viewRange()[0])
-
-    lr.sigRegionChanged.connect(update_plot)
-    tz.sigXRangeChanged.connect(update_region)
-
     tz.setLabel("bottom", f"{xlabel}")
     tz.setLabel("left", "Intensity (cts / pixel)")
-    update_plot()
+    if lr is not None:
+        _link_region_to_zoom(lr, tz)
 
     return

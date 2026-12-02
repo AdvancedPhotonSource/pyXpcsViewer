@@ -1,6 +1,7 @@
 # Copyright © UChicago Argonne LLC
 # See LICENSE file for details
 import logging
+from typing import Any
 
 import numpy as np
 import pyqtgraph as pg
@@ -75,8 +76,123 @@ def _num_subplots(g2, plot_type: str) -> int:
     raise ValueError(f"Unsupported plot_type: {plot_type!r}")
 
 
+def _log_mapped(x: np.ndarray, y: np.ndarray, log_x: bool, log_y: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Map data to the coordinates of a plot whose axes are in the given log modes."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return (np.log10(x) if log_x else x), (np.log10(y) if log_y else y)
+
+
+class G2CurveItem(pg.ScatterPlotItem):
+    """Markers and error bars of one g2 curve.
+
+    ``PlotItem.plot()`` would be the obvious way to draw the markers, but the
+    ``PlotDataItem`` it creates rebuilds them on every parent/view change --
+    five or six times while it is being added to a plot. With one curve per
+    file and q-bin that put a replot at ~2.5 ms per curve, i.e. seconds for a
+    few dozen files. A bare scatter item is built once.
+
+    In exchange this class does the two things ``PlotDataItem`` did for us:
+    follow the plot's log-axis mode (:meth:`setLogMode`, called by
+    ``PlotItem``) and hand the CSV exporter the unmapped data
+    (:meth:`getOriginalDataset`). The error bars follow the log mode too.
+    """
+
+    def __init__(
+        self,
+        tau: np.ndarray,
+        g2: np.ndarray,
+        g2_err: np.ndarray,
+        color: Any,
+        symbol: str,
+        symbol_size: int = 5,
+        name: str | None = None,
+    ) -> None:
+        self._raw = (tau, g2, g2_err)
+        self._log_mode = (True, False)  # how pg_plot sets up its axes: log tau, linear g2
+        x, y, top, bottom = self._mapped()
+        super().__init__(
+            x=x,
+            y=y,
+            symbol=symbol,
+            size=symbol_size,
+            pen=pg.mkPen(color=color, width=1),
+            brush=None,  # no fill -> hollow markers
+            name=name,
+        )
+        self.error_bars = pg.ErrorBarItem(x=x, y=y, top=top, bottom=bottom, pen=pg.mkPen(color=color, width=2))
+
+    def _mapped(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Marker positions and error-bar lengths in the current log mode."""
+        tau, g2, err = self._raw
+        log_x, log_y = self._log_mode
+        x, y = _log_mapped(tau, g2, log_x, log_y)
+        if not log_y:
+            return x, y, err, err
+        _, upper = _log_mapped(tau, g2 + err, log_x, True)
+        _, lower = _log_mapped(tau, g2 - err, log_x, True)
+        return x, y, upper - y, y - lower
+
+    def setLogMode(self, xState: bool, yState: bool) -> None:
+        """Re-map markers and error bars when the plot's log-axis mode changes."""
+        mode = (bool(xState), bool(yState))
+        if mode == self._log_mode:
+            return
+        self._log_mode = mode
+        x, y, top, bottom = self._mapped()
+        self.setData(x=x, y=y)
+        self.error_bars.setData(x=x, y=y, top=top, bottom=bottom)
+
+    def getOriginalDataset(self) -> tuple[np.ndarray, np.ndarray]:
+        """Unmapped ``(tau, g2)``, which is what the CSV exporter should write."""
+        return self._raw[0], self._raw[1]
+
+
+class G2FitLine(pg.PlotCurveItem):
+    """Fitted g2 curve; the line counterpart of :class:`G2CurveItem` (same reasoning)."""
+
+    def __init__(self, tau: np.ndarray, g2: np.ndarray, color: Any, width: float = 2.5) -> None:
+        self._raw = (tau, g2)
+        self._log_mode = (True, False)
+        x, y = _log_mapped(tau, g2, True, False)
+        super().__init__(x=x, y=y, pen=pg.mkPen(color, width=width))
+
+    def setLogMode(self, xState: bool, yState: bool) -> None:
+        """Re-map the line when the plot's log-axis mode changes."""
+        mode = (bool(xState), bool(yState))
+        if mode == self._log_mode:
+            return
+        self._log_mode = mode
+        x, y = _log_mapped(*self._raw, *mode)
+        self.setData(x=x, y=y)
+
+    def getOriginalDataset(self) -> tuple[np.ndarray, np.ndarray]:
+        """Unmapped ``(tau, g2)``, which is what the CSV exporter should write."""
+        return self._raw
+
+
+def _reusable_axes(hdl: Any, layout: tuple[int, int, bool, bool]) -> list[Any] | None:
+    """Return the subplot grid a previous call left on *hdl*, if it can be drawn on again.
+
+    The grid is reusable when the requested layout is unchanged and every
+    subplot is still in the widget's layout (anything else that cleared the
+    widget, e.g. removing the last target file, invalidates it).
+    """
+    cached = getattr(hdl, "_g2_grid", None)
+    live = getattr(getattr(hdl, "ci", None), "items", None)
+    if cached is None or live is None:
+        return None
+    key, axes = cached
+    if key != layout or len(live) != len(axes) or any(ax not in live for ax in axes):
+        return None
+    return list(axes)
+
+
 def _setup_subplots(hdl, num_figs, num_col, y_auto, show_label=True, stability_legend=False):
     """Create and configure the subplot grid for G2 plotting.
+
+    Tearing down and rebuilding the subplots (27 of them for 27 q-bins) costs
+    several hundred ms per replot, so when the previous call left the same
+    grid behind its subplots are emptied and reused instead.
 
     Args:
         hdl: Plot handler supporting ``addPlot``, ``adjust_canvas_size``, ``clear``.
@@ -93,6 +209,18 @@ def _setup_subplots(hdl, num_figs, num_col, y_auto, show_label=True, stability_l
     row = (num_figs + col - 1) // col
 
     hdl.adjust_canvas_size(num_col=col, num_row=row)
+
+    layout = (num_figs, col, bool(show_label), bool(stability_legend))
+    axes = _reusable_axes(hdl, layout)
+    if axes is not None:
+        for ax in axes:
+            # auto-range off first: clear() would otherwise re-range once per removed item
+            ax.disableAutoRange()
+            ax.clear()
+            ax.setTitle(None)
+            ax.setMouseEnabled(x=False, y=y_auto)
+        return axes
+
     hdl.clear()
 
     axes = []
@@ -109,7 +237,41 @@ def _setup_subplots(hdl, num_figs, num_col, y_auto, show_label=True, stability_l
 
         ax.setMouseEnabled(x=False, y=y_auto)
 
+    hdl._g2_grid = (layout, axes)
     return axes
+
+
+def _begin_axes(axes: list[Any]) -> None:
+    """Per-subplot setup that does not depend on the curves: axis mode and labels.
+
+    Auto-range stays off while curves are added (it would re-range the view,
+    and re-map every curve already in it, once per added item);
+    :func:`_finish_axes` sets the final range once.
+    """
+    for ax in axes:
+        ax.disableAutoRange()
+        ax.setLogMode(x=True, y=False)
+        ax.setLabel("bottom", "tau (s)")
+        ax.setLabel("left", "g2")
+
+
+def _finish_axes(axes: list[Any], x_range: Any, y_range: Any) -> None:
+    """Set each subplot's view range once, after all of its curves exist.
+
+    Args:
+        axes: The subplots.
+        x_range: ``log10`` time range to show, or ``None`` to auto-range.
+        y_range: g2 range to show, or ``None`` to auto-range.
+    """
+    for ax in axes:
+        if x_range is None:
+            ax.enableAutoRange(axis="x")
+        else:
+            ax.setRange(xRange=x_range)
+        if y_range is None:
+            ax.enableAutoRange(axis="y")
+        else:
+            ax.setRange(yRange=y_range)
 
 
 # ---------------------------------------------------------------------------
@@ -187,6 +349,7 @@ def pg_plot(
     t0_range = np.log10(t_range) if t_range else None
 
     axes = _setup_subplots(hdl, num_figs, num_col, y_auto, show_label)
+    _begin_axes(axes)
 
     num_qval = g2[0].shape[1]
 
@@ -214,6 +377,7 @@ def pg_plot(
             elif plot_type == "single":
                 ax = axes[m]
                 color = colors[n % len(colors)]
+                label = labels[m][n]
                 ax.setTitle(xf_list[m].label)
             else:  # single-combined
                 ax = axes[0]
@@ -227,23 +391,14 @@ def pg_plot(
             pg_plot_one_g2(
                 ax, x, y, y_err, color, label=label, symbol=symbol, symbol_size=marker_size,
             )
-            ax.setLabel("bottom", "tau (s)")
-            ax.setLabel("left", "g2")
-
-            if not y_auto:
-                ax.setRange(yRange=y_range)
-            if not t_auto:
-                ax.setRange(xRange=t0_range)
 
             if show_fit and fit_summary is not None and fit_summary["fit_line"][n].get("success", False):
                 y_fit = fit_summary["fit_line"][n]["fit_y"] + m * offset
                 y_fit = y_fit - baseline_offset[n] + 1.0
                 fit_color = colors[n % len(colors)] if plot_type == "single" else colors[rows[m] % len(colors)]
-                ax.plot(
-                    fit_summary["fit_line"][n]["fit_x"],
-                    y_fit,
-                    pen=pg.mkPen(fit_color, width=2.5),
-                )
+                ax.addItem(G2FitLine(fit_summary["fit_line"][n]["fit_x"], y_fit, fit_color))
+
+    _finish_axes(axes, t0_range, y_range)
 
 
 def pg_plot_stability(
@@ -309,6 +464,7 @@ def pg_plot_stability(
     t0_range = np.log10(t_range) if t_range else None
 
     axes = _setup_subplots(hdl, num_figs, num_col, y_auto, show_label, stability_legend=True)
+    _begin_axes(axes)
 
     num_qval = g2[0].shape[1]
     row_indices = np.arange(len(g2))
@@ -336,41 +492,28 @@ def pg_plot_stability(
             y_err = g2_err[m][:, n]
 
             pg_plot_one_g2(ax, x, y, y_err, color, label=label, symbol=symbol, symbol_size=marker_size)
-            ax.setLabel("bottom", "tau (s)")
-            ax.setLabel("left", "g2")
 
-            if not y_auto:
-                ax.setRange(yRange=y_range)
-            if not t_auto:
-                ax.setRange(xRange=t0_range)
+    _finish_axes(axes, t0_range, y_range)
 
 
 def pg_plot_one_g2(ax, x, y, dy, color: tuple[int, ...], label: str | None, symbol: str, symbol_size: int = 5) -> None:
     """Plot a single G2 curve with error bars on a pyqtgraph axis.
 
+    The axis is expected to be in log-x mode already (see :func:`_begin_axes`).
+
     Args:
-        ax: pyqtgraph ``PlotWidget`` / ``PlotItem`` to draw on.
+        ax: pyqtgraph ``PlotItem`` to draw on.
         x: Elapsed time array.
         y: Normalized G2 values.
-        dy: G2 error bars (displayed as upper errors only).
+        dy: G2 error bars.
         color: RGB colour tuple for the curve and markers.
         label: Legend label, or ``None`` for no entry.
         symbol: pyqtgraph marker symbol name.
         symbol_size: Diameter of markers in points.
     """
-    pen = pg.mkPen(color=color, width=2)
-    line = pg.ErrorBarItem(x=np.log10(x), y=y, top=dy, bottom=dy, pen=pen)
-
-    ax.plot(
-        x,
-        y,
-        pen=None,
-        symbol=symbol,
-        name=label,
-        symbolSize=symbol_size,
-        symbolPen=pg.mkPen(color=color, width=1),
-        symbolBrush=None,  # no fill → hollow markers
-    )
-    ax.setLogMode(x=True, y=None)
-    ax.addItem(line)
-
+    # tau=0 (zero-lag) entries can't be shown on the log-scale time axis; drop them
+    # rather than feeding log10 a zero and getting -inf.
+    valid = x > 0
+    curve = G2CurveItem(x[valid], y[valid], dy[valid], color, symbol, symbol_size, name=label)
+    ax.addItem(curve)
+    ax.addItem(curve.error_bars)

@@ -1,11 +1,185 @@
 # Copyright © UChicago Argonne LLC
 # See LICENSE file for details
+from collections.abc import Sequence
+from typing import Any
+
 import numpy as np
 import pyqtgraph as pg
 from pyqtgraph import GraphicsLayoutWidget, ImageView, QtCore, QtGui
 from PySide6.QtCore import QSize
 
 pg.setConfigOptions(imageAxisOrder="row-major")
+
+Range2D = Sequence[Sequence[float]]
+
+
+def constrain_view_range(
+    requested: Range2D,
+    current: Range2D,
+    image: Range2D,
+    min_zoom: float = 0.5,
+    min_span: float = 4.0,
+) -> list[list[float]]:
+    """Fit a requested view range to the rules that keep an image on screen.
+
+    All three ranges are ``((x0, x1), (y0, y1))`` in view coordinates with
+    ``x0 < x1`` and ``y0 < y1``. Two rules apply, in this order:
+
+    * Zoom. The image may not be drawn smaller than ``min_zoom`` times the
+      size at which it exactly fits the view, and the view may not show less
+      than ``min_span`` along its shorter side. A request beyond either bound
+      is scaled back uniformly, so the aspect ratio of *requested* is kept.
+    * Position. Along each axis, where the view is wider than the image the
+      whole image stays inside the view; where the view is narrower it stays
+      inside the image. Either way the image cannot leave the view.
+
+    Args:
+        requested: The range the caller wants to show.
+        current: The range shown now. A zoom request that overshoots a bound
+            stops on the way from here to *requested*, about the same fixed
+            point (the mouse cursor for a wheel zoom), so that more scrolling
+            at the bound leaves the view where it is.
+        image: The extent of the image.
+        min_zoom: Smallest size of the image relative to its fit size.
+        min_span: Smallest extent of the view along its shorter side.
+
+    Returns:
+        The range to show, as ``[[x0, x1], [y0, y1]]``.
+    """
+    out = [[float(requested[0][0]), float(requested[0][1])], [float(requested[1][0]), float(requested[1][1])]]
+    span = [out[0][1] - out[0][0], out[1][1] - out[1][0]]
+    img_span = [image[0][1] - image[0][0], image[1][1] - image[1][0]]
+    if min(span) <= 0 or min(img_span) <= 0:
+        return out
+
+    min_span = min(min_span, *img_span)
+    zoom_out = min(span[0] / img_span[0], span[1] / img_span[1]) * min_zoom
+    factor = 1.0
+    if zoom_out > 1.0:
+        factor = 1.0 / zoom_out
+    elif min(span) < min_span:
+        factor = min_span / min(span)
+
+    if factor != 1.0:
+        cur_span = [current[0][1] - current[0][0], current[1][1] - current[1][0]]
+        step = -1.0
+        if min(cur_span) > 0 and span[0] != cur_span[0]:
+            same_shape = abs(span[0] * cur_span[1] - span[1] * cur_span[0]) <= 1e-6 * span[0] * cur_span[1]
+            if same_shape:
+                step = (span[0] * factor - cur_span[0]) / (span[0] - cur_span[0])
+        for ax in (0, 1):
+            if 0.0 <= step <= 1.0:
+                out[ax] = [current[ax][i] + (out[ax][i] - current[ax][i]) * step for i in (0, 1)]
+            else:
+                # The current view is itself out of bounds, or has another
+                # shape (the widget was resized): scale about the centre.
+                center = 0.5 * (out[ax][0] + out[ax][1])
+                half = 0.5 * span[ax] * factor
+                out[ax] = [center - half, center + half]
+
+    for ax in (0, 1):
+        lo, hi = out[ax]
+        width = hi - lo
+        if width >= img_span[ax]:
+            start = min(max(lo, image[ax][1] - width), image[ax][0])
+        else:
+            start = min(max(lo, image[ax][0]), image[ax][1] - width)
+        out[ax] = [start, start + width]
+    return out
+
+
+class ImageViewBox(pg.ViewBox):
+    """A ``ViewBox`` that cannot lose sight of the image it shows.
+
+    Mouse-wheel and trackpad zooming is anchored at the cursor, so with
+    pyqtgraph's own ``setLimits`` a zoom-out that reaches ``maxXRange`` goes on
+    sliding the view away from the image, and nothing stops a drag or a zoom-in
+    from leaving it behind. ``setLimits`` also clips one axis at a time, which
+    breaks a locked aspect ratio. This class leaves those limits unset and
+    applies :func:`constrain_view_range` to every range change instead.
+    """
+
+    def __init__(self, *args: Any, min_zoom: float = 0.5, min_visible_pixels: float = 4.0, **kwargs: Any) -> None:
+        """Initialize the view box.
+
+        Args:
+            *args: Passed to :class:`pyqtgraph.ViewBox`.
+            min_zoom: Smallest size the image may be zoomed out to, relative
+                to the size at which it exactly fits the view.
+            min_visible_pixels: Fewest image pixels the shorter side of the
+                view may be zoomed in to.
+            **kwargs: Passed to :class:`pyqtgraph.ViewBox`.
+        """
+        super().__init__(*args, **kwargs)
+        self.min_zoom = min_zoom
+        self.min_visible_pixels = min_visible_pixels
+        self._kept_item: Any = None
+
+    def keep_in_view(self, item: Any) -> None:
+        """Keep *item*, an ``ImageItem`` shown in this view box, in view."""
+        self._kept_item = item
+        self.updateViewRange()
+
+    def updateViewRange(self, forceX: bool = False, forceY: bool = False) -> None:
+        """Constrain the target range, then let pyqtgraph apply it.
+
+        Every range change (wheel, drag, auto-range, the context menu, a
+        resize) ends here, so this is the one place the rules need applying.
+        """
+        self._constrain_target(forceX, forceY)
+        super().updateViewRange(forceX, forceY)
+
+    def _constrain_target(self, force_x: bool, force_y: bool) -> None:
+        # getattr: ViewBox.__init__ updates the range before our own
+        # attributes exist.
+        item = getattr(self, "_kept_item", None)
+        if item is None or item.image is None:
+            return
+        rect = item.mapRectToParent(item.boundingRect())
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+        image = ((rect.left(), rect.right()), (rect.top(), rect.bottom()))
+        pixel = min(rect.width() / item.width(), rect.height() / item.height())
+
+        target = self.state["targetRange"]
+        requested = self._view_range_for(target, force_x, force_y)
+        fitted = constrain_view_range(
+            requested, self.state["viewRange"], image, self.min_zoom, self.min_visible_pixels * pixel
+        )
+        tolerance = 1e-9 * max(requested[0][1] - requested[0][0], requested[1][1] - requested[1][0])
+        if all(abs(fitted[ax][i] - requested[ax][i]) <= tolerance for ax in (0, 1) for i in (0, 1)):
+            return
+        # Move the target by the same scale and shift that took the requested
+        # view to the fitted one. Storing the fitted view itself would replace
+        # the target by one already padded to the widget's shape, which then
+        # grows again on every resize.
+        scale = (fitted[0][1] - fitted[0][0]) / (requested[0][1] - requested[0][0])
+        self.state["targetRange"] = [
+            [fitted[ax][0] + (value - requested[ax][0]) * scale for value in target[ax]] for ax in (0, 1)
+        ]
+
+    def _view_range_for(self, target: Range2D, force_x: bool, force_y: bool) -> list[list[float]]:
+        """Return the range ``ViewBox.updateViewRange`` shows for *target* under the aspect lock."""
+        out = [list(target[0]), list(target[1])]
+        aspect = self.state["aspectLocked"]
+        bounds = self.rect()
+        width, height = out[0][1] - out[0][0], out[1][1] - out[1][0]
+        if aspect is False or 0 in (aspect, width, height, bounds.width(), bounds.height()):
+            return out
+        view_ratio = bounds.width() / bounds.height() / aspect
+        if force_x:
+            keep_x = True
+        elif force_y:
+            keep_x = False
+        else:
+            keep_x = width / height > view_ratio
+        if keep_x:
+            pad = 0.5 * (width / view_ratio - height)
+            out[1] = [out[1][0] - pad, out[1][1] + pad]
+        else:
+            pad = 0.5 * (height * view_ratio - width)
+            out[0] = [out[0][0] - pad, out[0][1] + pad]
+        return out
 
 
 class ImageViewPlotItem(ImageView):
@@ -18,11 +192,20 @@ class ImageViewPlotItem(ImageView):
 
 
 class ImageViewDev(ImageView):
-    """Extended ``ImageView`` with ROI management (Pie, Circle, Line, Center, Ring types)."""
+    """Extended ``ImageView`` with ROI management (Pie, Circle, Line, Center, Ring types).
+
+    Unless the caller supplies a view, the image is shown in an
+    :class:`ImageViewBox`, which stops it being zoomed out below half its fit
+    size or moved out of the view.
+    """
 
     def __init__(self, *args, **kwargs) -> None:
         """Initialize and set up empty ROI tracking dicts."""
+        if len(args) < 3:  # ImageView(parent, name, view, ...)
+            kwargs.setdefault("view", ImageViewBox())
         super().__init__(*args, **kwargs)
+        if isinstance(self.view, ImageViewBox):
+            self.view.keep_in_view(self.imageItem)
         self.roi_record = {}
         self.roi_idx = 0
 

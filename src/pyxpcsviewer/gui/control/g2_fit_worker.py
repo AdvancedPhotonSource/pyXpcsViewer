@@ -54,17 +54,22 @@ class G2FitWorker(QtCore.QRunnable):
     @Slot()
     def run(self) -> None:
         """Entry point for the :class:`QRunnable` — fit every file, then signal completion."""
-        file_inputs = [xf.get_g2_data(qrange=self.q_range, trange=self.t_range) for xf in self.xf_list]
-        results = fit_g2_batch(
-            file_inputs,
-            self.bounds,
-            self.fit_flag,
-            self.fit_func,
-            self.q_range,
-            self.t_range,
-            progress_callback=lambda done, total: self.signals.progress.emit(done, total),
-            executor=self.executor,
-        )
+        try:
+            file_inputs = [xf.get_g2_data(qrange=self.q_range, trange=self.t_range) for xf in self.xf_list]
+            results = fit_g2_batch(
+                file_inputs,
+                self.bounds,
+                self.fit_flag,
+                self.fit_func,
+                self.q_range,
+                self.t_range,
+                progress_callback=lambda done, total: self.signals.progress.emit(done, total),
+                executor=self.executor,
+            )
+        except Exception:
+            # every exit has to emit finished, otherwise the GUI waits for this fit forever
+            logger.exception("g2 fit job failed")
+            results = [None] * len(self.xf_list)
         for xf, fit_summary in zip(self.xf_list, results, strict=True):
             xf.fit_summary = fit_summary
         self.signals.finished.emit()

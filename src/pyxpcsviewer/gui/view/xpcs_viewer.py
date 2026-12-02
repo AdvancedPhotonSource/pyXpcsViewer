@@ -5,13 +5,14 @@ import os
 import platform
 import sys
 import traceback
+from typing import Any
 
 import numpy as np
 import psutil
 import pyqtgraph as pg
 from pyqtgraph.parametertree import Parameter
 from PySide6 import QtCore, QtWidgets
-from PySide6.QtCore import Qt, qInstallMessageHandler
+from PySide6.QtCore import qInstallMessageHandler
 from PySide6.QtWidgets import QMessageBox
 
 from pyxpcsviewer.core.g2_utils import has_G2_field
@@ -19,6 +20,7 @@ from pyxpcsviewer.gui.control.job_manager import JobManager
 from pyxpcsviewer.gui.control.plot_controller import PlotController
 from pyxpcsviewer.gui.model.file_locator import FileLocator
 
+from .g2_debug_dialog import G2DebugDialog
 from .viewer_ui import Ui_mainWindow as Ui
 
 home_dir = os.path.join(os.path.expanduser("~"), ".pyxpcsviewer")
@@ -90,6 +92,13 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
     and ``self.jobs`` (:class:`~pyxpcsviewer.gui.control.job_manager.JobManager`).
     """
 
+    # How long the target-list selection must stay unchanged before the plot
+    # follows it (see request_plot). The idle delay outlasts a key auto-repeat,
+    # so holding an arrow key replots once, at the end; the longer one applies
+    # while the mouse button is down on the list, i.e. during a drag-select.
+    REPLOT_DELAY_MS = 50
+    REPLOT_DELAY_HELD_MS = 300
+
     def __init__(self, path=None, label_style=None):
         """Initialize the main window, set up the viewer kernel and connect signals.
 
@@ -141,6 +150,17 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
         # manually-tightened bound. Unlocked again in add_target() whenever
         # the list starts out empty.
         self._g2_bounds_initialized = False
+        # G2 outlier debug dialog (lazy: None until the first Debug click)
+        self._g2_debug_dialog: G2DebugDialog | None = None
+        # guards the one-time selectionChanged wiring in update_box()
+        self._target_selection_wired = False
+        # selection changes replot through this timer, not directly (see request_plot)
+        self._replot_timer = QtCore.QTimer(self)
+        self._replot_timer.setSingleShot(True)
+        self._replot_timer.timeout.connect(self._run_requested_plot)
+        self._target_mouse_down = False
+        self._target_viewport = self.list_view_target.viewport()
+        self._target_viewport.installEventFilter(self)
 
         if path is not None:
             self.start_wd = path
@@ -159,7 +179,6 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
         # self.saxs1d_lb_type.currentIndexChanged.connect(self.switch_saxs1d_line)
 
         self.tabWidget.currentChanged.connect(self.update_plot)
-        self.list_view_target.clicked.connect(self.update_plot)
 
         self.mp_2t_hdls = None
         self.init_twotime_plot_handler()
@@ -179,9 +198,12 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
         self.saxs2d_autolevel.stateChanged.connect(self.update_saxs2d_level)
         self.btn_deselect.clicked.connect(self.clear_target_selection)
         self.list_view_target.doubleClicked.connect(self.show_dataset)
+        # Double-clicking a source entry adds it, as a shortcut for the "Add" button.
+        self.list_view_source.doubleClicked.connect(self.add_target)
         self.btn_select_bkgfile.clicked.connect(self.select_bkgfile)
         self.spinBox_saxs2d_selection.valueChanged.connect(self.plot_saxs_2d_selection)
         self.comboBox_twotime_selection.currentIndexChanged.connect(self.update_plot)
+        self.comboBox_g2_style.currentIndexChanged.connect(self.update_plot)
         self.pushButton_4.clicked.connect(self.update_plot)
         self.pushButton_5.clicked.connect(self.update_plot)
         self.comboBox_qmap_target.currentIndexChanged.connect(self.update_plot)
@@ -194,6 +216,19 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
         self.pushButton_G2_regroup.clicked.connect(self.process_G2_regroup)
         self.pushButton_G2_savefile.clicked.connect(self.savefile_G2_regroup)
         self.pushButton_G2_loadQMap.clicked.connect(self.load_external_qmap_for_G2_regroup)
+        self.pushButton_G2_debug.clicked.connect(self.debug_G2_regroup)
+        # Min Tag needs BOTH switches on; Designer connections cannot express an
+        # AND, so this slot owns its enabled state (including the initial one).
+        self.checkBox_G2_removeoutlier.toggled.connect(self._update_G2_mintag_enabled)
+        self.checkBox_G2_combineoutlier.toggled.connect(self._update_G2_mintag_enabled)
+        self._update_G2_mintag_enabled()
+        # Target is meaningless for G2-smooth-bkg (always uses the raw numerator
+        # against a smooth background); grey it out when that method is picked.
+        # Also needs to follow Remove Outlier (Designer's direct connection to
+        # this pair would otherwise fight this slot), same AND pattern as Min Tag.
+        self.comboBox_G2_outliermethod.currentTextChanged.connect(self._update_G2_outliertarget_enabled)
+        self.checkBox_G2_removeoutlier.toggled.connect(self._update_G2_outliertarget_enabled)
+        self._update_G2_outliertarget_enabled()
 
         self.g2_fitting_function.currentIndexChanged.connect(self.update_g2_fitting_function)
         self.btn_up.clicked.connect(lambda: self.reorder_target("up"))
@@ -211,6 +246,7 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
 
     def closeEvent(self, event) -> None:
         """Release background resources (e.g. the pre-warmed fit process pool) on window close."""
+        self._replot_timer.stop()
         if self.jobs is not None:
             self.jobs.shutdown()
         super().closeEvent(event)
@@ -227,8 +263,40 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
         selected_row.sort()
         return selected_row
 
-    def update_plot(self):
+    def request_plot(self, *_args: Any) -> None:
+        """Schedule a replot for a change of the target-list selection.
+
+        Replots are synchronous and, with many files on the G2 tab, slow
+        enough that following every intermediate selection state froze the
+        GUI: a drag-select across 28 files replotted 28 times, and removing a
+        file replotted twice (once for the selection it clears). Restarting a
+        single-shot timer turns such a burst into one :meth:`update_plot`
+        call, made once the selection has settled.
+        """
+        held = self._target_mouse_down
+        self._replot_timer.start(self.REPLOT_DELAY_HELD_MS if held else self.REPLOT_DELAY_MS)
+
+    def _run_requested_plot(self) -> None:
+        """Timer slot for :meth:`request_plot`."""
+        self.update_plot()
+
+    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        """Track the mouse button on the target list, to tell a drag-select from a finished click."""
+        if watched is self._target_viewport:
+            etype = event.type()
+            if etype == QtCore.QEvent.Type.MouseButtonPress:
+                self._target_mouse_down = True
+            elif etype == QtCore.QEvent.Type.MouseButtonRelease:
+                self._target_mouse_down = False
+                if self._replot_timer.isActive():
+                    # the gesture is over; no need to wait out the drag delay
+                    self._replot_timer.start(0)
+        return super().eventFilter(watched, event)
+
+    def update_plot(self) -> None:
         """Update the current tab's plot using dry-run diff against recorded kwargs."""
+        # whatever a pending request_plot() was waiting to show is shown by this call
+        self._replot_timer.stop()
         idx = self.tabWidget.currentIndex()
         tab_name = tab_mapping[idx]
         if tab_name == "average":
@@ -346,27 +414,92 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
     def load_external_qmap_for_G2_regroup(self) -> None:
         """Open a file dialog to select an external Q-map HDF5 file for G2 regrouping."""
         f = QtWidgets.QFileDialog.getOpenFileName(
-            self, caption="select the external qmap file for G2 regrouping", dir=None
+            self, caption="select the external qmap file for G2 regrouping", dir=self._current_dir()
         )[0]
         if os.path.isfile(f):
             self.label_G2_external_qmapfname.setText(f)
 
+    def _update_G2_mintag_enabled(self) -> None:
+        """Enable Min Tag only when outlier rejection *and* the persistence filter are on.
+
+        Min Tag is the count for "Combine Outlier", which in turn does nothing
+        while "Remove Outlier" is off, so it has to follow both. The rest of the
+        Group Setting box greys out with the master switch via plain Designer
+        connections; this one needs an AND, which Designer cannot express.
+        """
+        enabled = self.checkBox_G2_removeoutlier.isChecked() and self.checkBox_G2_combineoutlier.isChecked()
+        self.spinBox_G2_mintagcount.setEnabled(enabled)
+        self.label_G2_mintagcount.setEnabled(enabled)
+
+    def _update_G2_outliertarget_enabled(self) -> None:
+        """Enable Target only when outlier rejection is on *and* the method consults it.
+
+        "G2-smooth-bkg" always uses the raw numerator against a smooth
+        background, ignoring Target entirely -- greying it out avoids implying
+        it does anything for that method. Also follows Remove Outlier, since
+        Designer's direct connection to this pair would otherwise fight this
+        slot on method changes.
+        """
+        enabled = (
+            self.checkBox_G2_removeoutlier.isChecked()
+            and self.comboBox_G2_outliermethod.currentText() != "G2-smooth-bkg"
+        )
+        self.comboBox_G2_outliertarget.setEnabled(enabled)
+        self.label_G2_outliertarget.setEnabled(enabled)
+
+    def _resolve_G2_target_rows(self, title: str) -> list[int] | None:
+        """Resolve which target file the G2 regroup actions apply to.
+
+        All three act on a single file. An explicit selection always wins. With
+        nothing selected there is exactly one unambiguous fallback -- a lone
+        target file -- so use it; anything else is genuinely ambiguous and says
+        so, because silently doing nothing reads as a broken button.
+
+        Args:
+            title: Message-box title, e.g. ``"ReGroup"``.
+
+        Returns:
+            The rows to act on, or ``None`` if the caller should abort (a
+            warning has already been shown).
+        """
+        rows = self.get_selected_rows()
+        if rows:
+            return rows
+
+        n_target = len(self.model.target) if self.model is not None else 0
+        if n_target == 1:
+            self.statusbar.showMessage(f"{title}: using the only file in the target list.", 5000)
+            return [0]
+        if n_target == 0:
+            QMessageBox.warning(
+                self,
+                title,
+                "No files in the target list.\n\nAdd a file before running this.",
+            )
+        else:
+            QMessageBox.warning(
+                self,
+                title,
+                f"Nothing is selected, and there are {n_target} files in the target list.\n\n"
+                "Select the file you want to use.",
+            )
+        return None
+
     def savefile_G2_regroup(self):
         """Prompt the user to choose a save location and delegate to :meth:`PlotController.savefile_G2_regroup`."""
-        kwargs = {
-            "rows": self.get_selected_rows(),
-        }
-        if len(kwargs["rows"]) == 0:
+        rows = self._resolve_G2_target_rows("Save G2 regrouping")
+        if rows is None:
             return None
+        kwargs = {"rows": rows}
 
         save_fname = QtWidgets.QFileDialog.getSaveFileName(
-            self, caption="select the save file for G2 regrouping", dir=None
+            self, caption="select the save file for G2 regrouping", dir=self._current_dir()
         )[0]
-
-        if save_fname:
-            kwargs["save_fname"] = save_fname
-        else:
-            kwargs["save_fname"] = None
+        if not save_fname:
+            # Cancelled: abort before the kernel is reached -- save_G2(None)
+            # would otherwise overwrite the original file in place.
+            return
+        kwargs["save_fname"] = save_fname
 
         flag = self.plots.savefile_G2_regroup(**kwargs)
         if flag:
@@ -374,13 +507,59 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
         else:
             QMessageBox.critical(self, "Save G2 regrouping", "Failed to save G2 regrouping.")
 
+    def debug_G2_regroup(self) -> None:
+        """Open the G2 outlier debug dialog for the first selected Multitau file.
+
+        Falls back to a lone target file when nothing is selected, and warns
+        when the choice is ambiguous (see :meth:`_resolve_G2_target_rows`).
+
+        The configured threshold/method are always applied (the "Remove
+        Outlier" checkbox is deliberately ignored — the dialog shows what
+        the settings would do). The heavy load/compute runs on a QThread
+        inside the dialog.
+        """
+        rows = self._resolve_G2_target_rows("G2 outlier debug")
+        if rows is None:
+            return
+        xf_list = self.model.get_xf_list(rows, filter_atype="Multitau")  # type: ignore[union-attr]
+        if len(xf_list) == 0:
+            return
+        xfile = xf_list[0]
+        if not has_G2_field(xfile.fname):  # type: ignore[no-untyped-call]
+            QMessageBox.critical(self, "No G2 data found", "No G2 data found in the selected dataset.")
+            return
+        if self._g2_debug_dialog is not None and self._g2_debug_dialog.isVisible():
+            self._g2_debug_dialog.raise_()
+            self._g2_debug_dialog.activateWindow()
+            return
+        self._g2_debug_dialog = G2DebugDialog(
+            xfile,
+            self.comboBox_G2_outliermethod.currentText(),
+            self.doubleSpinBox_G2_threshold.value(),
+            self.checkBox_G2_combineoutlier.isChecked(),
+            self.comboBox_G2_outliertarget.currentText(),
+            self.spinBox_G2_mintagcount.value(),
+            parent=self,
+        )
+        self._g2_debug_dialog.show()
+
     def process_G2_regroup(self) -> None:
-        """Re-group G2 correlations using internal, external, or drawn Q-map (delegates to ``self.plots``)."""
-        kwargs = {
-            "rows": self.get_selected_rows(),
-        }
-        if len(kwargs["rows"]) == 0:
+        """Re-group G2 correlations using internal, external, or drawn Q-map.
+
+        Runs ``self.plots.process_G2_regroup`` on a background thread via
+        :meth:`~pyxpcsviewer.gui.control.job_manager.JobManager.submit_g2_regroup`
+        instead of the GUI thread: with outlier rejection enabled this can take
+        several seconds, which would otherwise freeze the whole window.
+
+        With nothing selected, falls back to a lone target file and warns
+        otherwise (see :meth:`_resolve_G2_target_rows`).
+        """
+        # annotated: without it mypy infers dict[str, list[int]] from "rows" and
+        # rejects every str/float/bool setting added below
+        rows = self._resolve_G2_target_rows("ReGroup")
+        if rows is None:
             return None
+        kwargs: dict[str, Any] = {"rows": rows}
 
         qmap_method = {0: "internal", 1: "external", 2: "draw"}[self.tabWidget_G2_regroup.currentIndex()]
 
@@ -401,40 +580,87 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
             raise NotImplementedError("draw qmap is not implemented yet")
             return
 
-        self.plots.process_G2_regroup(**kwargs)
+        # g2_err estimator: "per-pixel" (scatter of pixels in the dq bin) or
+        # "sq-group" (scatter of the sq-bin averages); g2 itself is unaffected.
+        kwargs["error_model"] = self.comboBox_G2_errormodel.currentText()
 
+        # Which per-pixel quantity the outlier statistic runs on ("G2" or
+        # "g2-per-pixel"). Sent unconditionally: with rejection off the threshold
+        # of -1.0 makes it moot, and the kwargs dict keeps a stable shape.
+        kwargs["target"] = self.comboBox_G2_outliertarget.currentText()
+
+        # Outlier removal settings from the G2 Regroup UI widgets
+        if self.checkBox_G2_removeoutlier.isChecked():
+            kwargs["outlier_method"] = self.comboBox_G2_outliermethod.currentText()
+            kwargs["outlier_threshold"] = self.doubleSpinBox_G2_threshold.value()
+            kwargs["combine_outlier"] = self.checkBox_G2_combineoutlier.isChecked()
+            # "Combine Outlier" turns the persistence filter on; the spin box is its
+            # count. 1 reproduces the old flagged-anywhere-flagged-everywhere union.
+            kwargs["min_tag_count"] = (
+                self.spinBox_G2_mintagcount.value() if self.checkBox_G2_combineoutlier.isChecked() else 0
+            )
+        else:
+            kwargs["outlier_method"] = "MeanAbsoluteDeviation"
+            kwargs["outlier_threshold"] = -1.0
+            kwargs["combine_outlier"] = False
+            kwargs["min_tag_count"] = 0
+
+        self.pushButton_G2_regroup.setEnabled(False)
+        self.pushButton_G2_savefile.setEnabled(False)
+        self.jobs.submit_g2_regroup(self.plots, kwargs, on_finished=self._on_G2_regroup_finished)
+        return None
+
+    def _on_G2_regroup_finished(self, error: str | None) -> None:
+        """Re-enable G2-regroup controls, then either report an error or refresh the preview plot.
+
+        Args:
+            error: ``None`` on success, or the error message from a failed regroup.
+        """
+        self.pushButton_G2_regroup.setEnabled(True)
+        self.pushButton_G2_savefile.setEnabled(True)
+        if error is not None:
+            QMessageBox.critical(self, "G2 regrouping failed", error)
+            return
         g2_plot_kwargs = self.plot_g2(dryrun=True)
         self.plots.plot_g2(self.pg_regroup_g2, **g2_plot_kwargs)
 
     def plot_G2_regroup(self, dryrun: bool = False) -> dict | None:
-        """Display the G2 correlation data from regrouped results (or returns kwargs in dry-run mode)."""
+        """Display the G2 correlation data from regrouped results (or returns kwargs in dry-run mode).
+
+        Falls back to the first target file when nothing is selected, so entering
+        the tab shows data instead of waiting for a click. The read itself is one
+        detector frame out of the G2 cube (see
+        :meth:`~pyxpcsviewer.core.xpcs_file.XpcsFile.get_G2_data`), fast enough
+        that no progress dialog is warranted.
+        """
+        rows = self.get_selected_rows()
+        if len(rows) == 0 and len(self.model.target) > 0:
+            rows = [0]
         kwargs = {
-            "rows": self.get_selected_rows(),
+            "rows": rows,
             "target": self.comboBox_G2_target.currentText(),
             "delay_index": self.horizontalSlider_G2_delay.value(),
             "cmap": self.cb_saxs2D_cmap.currentText(),
             "vmin": self.doubleSpinBox_G2_vmin.value(),
             "vmax": self.doubleSpinBox_G2_vmax.value(),
         }
-        if len(kwargs["rows"]) == 0:
-            # no dataset selected
-            return
+        if len(rows) == 0:
+            # no target files at all
+            return None
 
         if dryrun:
             return kwargs
 
-        if not has_G2_field(self.model.target[kwargs["rows"][0]]):
-            QMessageBox.critical(self, "No G2 data found", "No G2 data found in the selected dataset.")
-            return
+        fname = self.model.target[rows[0]]
+        if not has_G2_field(fname):
+            # non-modal: this path now runs on every tab switch and selection
+            # change, so a modal box here would be in the way
+            logger.warning("no unnormalized G2 data in %s", fname)
+            self.statusbar.showMessage("No G2 data in the selected dataset.", 5000)
+            return None
 
-        self.progress = QtWidgets.QProgressDialog("Loading data, please wait...", None, 0, 0, self)
-        self.progress.setWindowModality(Qt.WindowModal)  # Blocks interaction with main window
-        self.progress.setRange(0, 0)  # Setting 0,0 makes it an infinite "spinner"
-        self.progress.show()
         self.plots.plot_G2_regroup(self.pg_regroup_G2, **kwargs)
-        self.progress.close()
-
-        return
+        return None
 
     def plot_metadata(self, dryrun: bool = False) -> dict | None:
         """Display HDF5 metadata in a ParameterTree widget (or return kwargs in dry-run)."""
@@ -521,7 +747,9 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
 
     def saxs1d_export(self) -> None:
         """Export SAXS-1D ROI data to the user-selected folder via :meth:`PlotController.export_saxs_1d`."""
-        folder = QtWidgets.QFileDialog.getExistingDirectory(self, caption="select a folder to export SAXS profiles")
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            self, caption="select a folder to export SAXS profiles", dir=self._current_dir()
+        )
 
         if folder in [None, ""]:
             return
@@ -608,6 +836,7 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
             "correct_diag": self.twotime_correct_diag.isChecked(),
             "autolevel": self.checkBox_twotime_autolevel.isChecked(),
             "selection": max(0, self.comboBox_twotime_selection.currentIndex()),
+            "g2_style": self.comboBox_g2_style.currentText(),
         }
         if dryrun:
             return kwargs
@@ -698,7 +927,7 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
 
     def select_bkgfile(self) -> None:
         """Open a file dialog to select a background SAXS-1D file for subtraction."""
-        path = self.work_dir.text()
+        path = self._current_dir()
         f = QtWidgets.QFileDialog.getOpenFileName(self, caption="select the file for background subtraction", dir=path)[
             0
         ]
@@ -708,18 +937,27 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
         else:
             return
 
+    def _average_save_dir(self) -> str:
+        """Folder to seed the average save-path/name dialogs with."""
+        save_path = self.avg_save_path.text()
+        return save_path if os.path.isdir(save_path) else self._current_dir()
+
     def set_average_save_path(self) -> None:
         """Open a directory dialog to set the save location for average results."""
-        save_path = QtWidgets.QFileDialog.getExistingDirectory(self, "Open directory")
+        save_path = QtWidgets.QFileDialog.getExistingDirectory(self, "Open directory", self._average_save_dir())
+        if not save_path:
+            return  # cancelled: keep the current value
         self.avg_save_path.clear()
         self.avg_save_path.setText(save_path)
         return
 
     def set_average_save_name(self) -> None:
         """Open a file-save dialog to set the output name for average results."""
-        save_name = QtWidgets.QFileDialog.getSaveFileName(self, "Save as")
+        save_name = QtWidgets.QFileDialog.getSaveFileName(self, "Save as", self._average_save_dir())[0]
+        if not save_name:
+            return  # cancelled: keep the current value
         self.avg_save_name.clear()
-        self.avg_save_name.setText(os.path.basename(save_name[0]))
+        self.avg_save_name.setText(os.path.basename(save_name))
         return
 
     def init_average(self) -> None:
@@ -917,25 +1155,34 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
         """Plot multitau G2 correlation curves with optional fitting overlay."""
         p = self.check_g2_number(tab="g2")
         bounds, fit_flag, fit_func = self.check_g2_fitting_number()
+        show_fit = self.g2_show_fit.isChecked()
+        q_auto = self.g2_qauto.isChecked()
+        t_auto = self.g2_tauto.isChecked()
 
+        # update_plot() replots when these kwargs differ from the last plot's.
+        # Every plot ends in init_g2(), which fills the auto q/t range (and, the
+        # first time, the tau bounds) back into the widgets -- so reading those
+        # widgets here while they have no effect would make each plot look like
+        # a change of its own inputs, and the next update_plot() would redraw
+        # an identical figure. Leave out what the plot is going to ignore.
         kwargs = {
             "num_col": self.sb_g2_column.value(),
             "offset": self.sb_g2_offset.value(),
-            "show_fit": self.g2_show_fit.isChecked(),
+            "show_fit": show_fit,
             "show_label": self.g2_show_label.isChecked(),
             "plot_type": self.g2_plot_type.currentText(),
-            "q_range": (p[0], p[1]),
-            "t_range": (p[2], p[3]),
+            "q_range": None if q_auto else (p[0], p[1]),
+            "t_range": None if t_auto else (p[2], p[3]),
             "y_range": (p[4], p[5]),
             "y_auto": self.g2_yauto.isChecked(),
-            "q_auto": self.g2_qauto.isChecked(),
-            "t_auto": self.g2_tauto.isChecked(),
+            "q_auto": q_auto,
+            "t_auto": t_auto,
             "rows": self.get_selected_rows(),
-            "bounds": bounds,
-            "fit_flag": fit_flag,
+            "bounds": bounds if show_fit else None,
+            "fit_flag": fit_flag if show_fit else None,
             "marker_size": self.g2_marker_size.value(),
             "subtract_baseline": self.g2_sub_baseline.isChecked(),
-            "fit_func": fit_func,
+            "fit_func": fit_func if show_fit else None,
             # 'label_size': self.sb_g2_label_size.value(),
         }
         if dryrun:
@@ -950,11 +1197,9 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
 
         # fitting must run (and finish) before pg_plot can draw the overlay;
         # run it in the background so the GUI doesn't freeze on curve_fit
-        q_range = None if kwargs["q_auto"] else kwargs["q_range"]
-        t_range = None if kwargs["t_auto"] else kwargs["t_range"]
         worker = self.jobs.submit_g2_fit(
-            q_range=q_range,
-            t_range=t_range,
+            q_range=kwargs["q_range"],
+            t_range=kwargs["t_range"],
             bounds=kwargs["bounds"],
             fit_flag=kwargs["fit_flag"],
             fit_func=kwargs["fit_func"],
@@ -987,18 +1232,21 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
     def plot_g2_stability(self, dryrun: bool = False):
         """Plot G2 stability (partial G2 vs time) curves for a single file."""
         p = self.check_g2_number(tab="g2_stability")
+        q_auto = self.g2_qauto_2.isChecked()
+        t_auto = self.g2_tauto_2.isChecked()
 
         kwargs = {
             "num_col": self.sb_g2_column_2.value(),
             "offset": self.sb_g2_offset_2.value(),
             "show_label": self.g2_show_label_2.isChecked(),
             "plot_type": self.g2_plot_type_2.currentText(),
-            "q_range": (p[0], p[1]),
-            "t_range": (p[2], p[3]),
+            # auto ranges are left out for the same reason as in plot_g2()
+            "q_range": None if q_auto else (p[0], p[1]),
+            "t_range": None if t_auto else (p[2], p[3]),
             "y_range": (p[4], p[5]),
             "y_auto": self.g2_yauto_2.isChecked(),
-            "q_auto": self.g2_qauto_2.isChecked(),
-            "t_auto": self.g2_tauto_2.isChecked(),
+            "q_auto": q_auto,
+            "t_auto": t_auto,
             "rows": self.get_selected_rows(),
             "marker_size": self.g2_marker_size_2.value(),
             "subtract_baseline": self.g2_sub_baseline_2.isChecked(),
@@ -1037,6 +1285,16 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
         self.update_box(self.model.source, mode="source")
         self.apply_filter_to_source()
 
+    def _current_dir(self) -> str:
+        """Directory the viewer is browsing right now, used to seed every file dialog.
+
+        This follows the folder chosen via "Load" (or typed into the work-dir
+        box) rather than the start-up directory, so dialogs open where the
+        user last navigated to.
+        """
+        path = self.work_dir.text()
+        return path if os.path.isdir(path) else self.start_wd
+
     def load_path(self, path=None, debug: bool = False) -> None:
         """Load a directory path, initialize the model/controllers, and reload the source list.
 
@@ -1049,14 +1307,20 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
             folder = QtWidgets.QFileDialog.getExistingDirectory(
                 self,
                 "Open directory",
-                self.start_wd,
+                self._current_dir(),
                 QtWidgets.QFileDialog.DontUseNativeDialog,
             )
+            if not folder:
+                # Cancelled: stay in the folder currently loaded instead of
+                # snapping back to the start-up directory.
+                return
         else:
             folder = path
 
         if not os.path.isdir(folder):
             self.statusbar.showMessage(f"{folder} is not a folder.")
+            if self.model is not None:
+                return  # keep the folder currently loaded
             folder = self.start_wd
 
         self.work_dir.setText(folder)
@@ -1090,6 +1354,13 @@ class XpcsViewer(QtWidgets.QMainWindow, Ui):
             self.list_view_source.parent().repaint()
         elif mode == "target":
             self.list_view_target.setModel(file_list)
+            if not self._target_selection_wired:
+                # setModel() is a no-op (and keeps the existing selection model)
+                # when called again with the same ListDataModel instance, which
+                # self.model.target always is -- so wire this only once, here,
+                # rather than on every add_target()/reload.
+                self.list_view_target.selectionModel().selectionChanged.connect(self.request_plot)
+                self._target_selection_wired = True
             self.box_target.setTitle(f"Target: {len(file_list):5d}")
             # on macos, the target box doesn't seem to update; force it
             file_list.layoutChanged.emit()

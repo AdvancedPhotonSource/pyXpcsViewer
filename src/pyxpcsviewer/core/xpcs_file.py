@@ -9,12 +9,19 @@ from functools import cached_property
 
 import numpy as np
 
-from .file_io.hdf_reader import get, get_analysis_type, read_metadata_to_dict
+from .file_io.hdf_reader import get, get_analysis_type, get_shape, get_slice, read_metadata_to_dict
 from .file_io.qmap_utils import get_qmap
 from .fitting import build_g2_fit_summary, fit_with_fixed, power_law
 from .twotime_utils import get_c2_stream, get_single_c2_from_hdf
 
 logger = logging.getLogger(__name__)
+
+
+def _g2_per_pixel(ip: np.ndarray, if1: np.ndarray, if2: np.ndarray) -> np.ndarray:
+    """Normalize one delay's ``(IP, IF, IF)`` detector frames into a per-pixel g2 image."""
+    denominator = if1 * if2
+    denominator[denominator == 0] = 1
+    return ip / denominator
 
 
 def create_id(fname, label_style=None, simplify_flag=True):
@@ -102,8 +109,8 @@ class XpcsFile:
         self.Iqp: np.ndarray = payload.pop("Iqp")
         self.Int_t: np.ndarray = payload.pop("Int_t")
         self.t0: float = payload.pop("t0")
-        self.t1: float = payload.pop("t1")
-        self.start_time: str = payload.pop("start_time")
+        self.t1: float | None = payload.pop("t1")
+        self.start_time: str | None = payload.pop("start_time")
         self.abs_cross_section_scale: float = payload.pop("abs_cross_section_scale")
 
         # only present for Multitau files
@@ -181,10 +188,10 @@ class XpcsFile:
         Returns:
             ``True`` if the field is resolvable and present, else ``False``.
         """
+        # probe the dataset instead of reading it: an absent field is an answer, not an error
         try:
-            get(self.fname, [field], "alias", ftype="nexus")
-            return True
-        except (KeyError, ValueError):
+            return get_shape(self.fname, field, mode="alias", ftype="nexus") is not None
+        except KeyError:
             return False
 
     def load_data(self) -> dict:
@@ -198,6 +205,8 @@ class XpcsFile:
         """
         # default common fields for both twotime and multitau analysis;
         fields = ["saxs_1d", "Iqp", "Int_t", "t0", "t1", "start_time"]
+        # a file lacking any of these still loads; the missing value reads as None
+        optional = ["t1", "start_time", "c2_stride_frame", "c2_avg_frame"]
 
         if "Multitau" in self.atype:
             fields = [*fields, "tau", "g2", "g2_err", "stride_frame", "avg_frame"]
@@ -211,12 +220,14 @@ class XpcsFile:
                 "c2_avg_frame",
             ]
 
-        ret = get(self.fname, fields, "alias", ftype="nexus")
+        ret = get(self.fname, fields, "alias", ftype="nexus", optional=optional)
 
         if "Twotime" in self.atype:
             stride_frame = ret.pop("c2_stride_frame")
             avg_frame = ret.pop("c2_avg_frame")
-            ret["c2_t0"] = ret["t0"] * stride_frame * avg_frame
+            if stride_frame is None or avg_frame is None:
+                logger.warning("%s lacks the twotime stride/avg config; assuming 1 for the C2 time step", self.fname)
+            ret["c2_t0"] = ret["t0"] * (stride_frame or 1) * (avg_frame or 1)
         if "Multitau" in self.atype:
             # correct g2_err to avoid fitting divergence
             # ret['g2_err_mod'] = self.correct_g2_err(ret['g2_err'])
@@ -286,7 +297,7 @@ class XpcsFile:
         return self.qmap.dplist
 
     @property
-    def static_num_pts(self) -> np.ndarray:
+    def static_num_pts(self) -> np.ndarray | None:
         return self.qmap.static_num_pts
 
     @property
@@ -433,26 +444,41 @@ class XpcsFile:
     def get_G2_data(self, target: str = "G2", delay_index: int = 0) -> np.ndarray:
         """Extract a single G2 channel array (raw counts, correlations, or fraction) for one delay bin.
 
+        Only the requested delay is read. The full ``G2`` cube is hundreds of MB
+        and is needed for regrouping but not for display, so unless it already
+        sits in the :attr:`G2` cache this partially reads the HDF5 dataset --
+        typically a few ms instead of a few seconds on a networked filesystem.
+
         Args:
             target: One of ``"G2"``, ``"IP"``, ``"IF"``, or ``"g2_per_pixel"``.
-            delay_index: Index into the first (delay) axis.
+            delay_index: Index into the first (delay) axis; clamped to the last delay.
 
         Returns:
             2D detector array for the requested channel.
+
+        Raises:
+            ValueError: If the file has no unnormalized G2 dataset.
         """
         assert target in ["G2", "IP", "IF", "g2_per_pixel"]
-        G2 = self.G2
-        assert G2 is not None
-        delay_index = min(delay_index, G2.shape[0] - 1)
+        channel_index = {"G2": 0, "IP": 1, "IF": 2}
 
-        if target in ["G2", "IP", "IF"]:
-            channel_index = {"G2": 0, "IP": 1, "IF": 2}[target]
-            return G2[delay_index, channel_index]
-        elif target == "g2_per_pixel":
-            denominator = G2[delay_index, 1] * G2[delay_index, 2]
-            denominator[denominator == 0] = 1
-            g2_per_pixel = G2[delay_index, 0] / denominator
-            return g2_per_pixel
+        # "G2" in self.__dict__ means the cached_property already holds the full
+        # cube (a previous regroup, say); slicing memory then beats re-reading.
+        cached: np.ndarray | None = self.__dict__.get("G2")
+        if cached is not None:
+            delay_index = min(delay_index, cached.shape[0] - 1)
+            if target in channel_index:
+                return cached[delay_index, channel_index[target]]
+            return _g2_per_pixel(cached[delay_index, 0], cached[delay_index, 1], cached[delay_index, 2])
+
+        shape = get_shape(self.fname, "G2")
+        if shape is None:
+            raise ValueError(f"no unnormalized G2 data in {self.fname}")
+        delay_index = min(delay_index, shape[0] - 1)
+        if target in channel_index:
+            return get_slice(self.fname, "G2", (delay_index, channel_index[target]))
+        frame = get_slice(self.fname, "G2", delay_index)  # (3, img_v, img_h)
+        return _g2_per_pixel(frame[0], frame[1], frame[2])
 
     def get_g2_data(
         self,
@@ -611,10 +637,14 @@ class XpcsFile:
         The result is stored in-place as ``self.g2`` and ``self.g2_err``.
 
         Args:
-            **kwargs: Forwarded to :func:`g2_utils.regroup_G2`.
+            **kwargs: Forwarded to :func:`g2_utils.regroup_G2`. ``scattering_1d``
+                defaults to this file's own time-averaged SAXS-1D intensity
+                (needed for ``outlier_method="G2-smooth-bkg"``) unless the
+                caller overrides it.
         """
         from .g2_utils import regroup_G2
 
+        kwargs.setdefault("scattering_1d", self.saxs_1d["Iq"][0])
         avg_result = regroup_G2(self.fname, {"G2": self.G2}, **kwargs)
         self.g2 = avg_result["g2"]
         self.g2_err = avg_result["g2_err"]
@@ -678,7 +708,7 @@ class XpcsFile:
         Returns:
             Dict with keys ``c2_mat``, ``delta_t``, ``acquire_period``, etc.
         """
-        assert self.c2_processed_bins is not None, "only twotime is supported"
+        assert self.c2_processed_bins is not None and self.c2_t0 is not None, "only twotime is supported"
         dq_processed = tuple(self.c2_processed_bins.tolist())
         assert selection >= 0 and selection < len(dq_processed), f"selection {selection} out of range {dq_processed}"
         config = (selection, correct_diag, max_size)
@@ -689,7 +719,7 @@ class XpcsFile:
                 self.fname,
                 selection=selection,
                 max_size=max_size,
-                t0=self.t0,
+                t0=self.c2_t0,
                 correct_diag=correct_diag,
             )
             self.c2_all_data = c2_result

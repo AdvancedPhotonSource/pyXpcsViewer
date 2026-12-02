@@ -1,6 +1,5 @@
 # Copyright © UChicago Argonne LLC
 # See LICENSE file for details
-from .view_utils import apply_zoom_limit
 
 
 def plot(
@@ -44,9 +43,9 @@ def plot(
     if not do_autorange:
         view_range = pg_hdl.view.viewRange()
 
-    # Set new image
+    # Set new image. The handler's ImageViewBox limits zooming and panning
+    # relative to whatever image is shown, so there is no limit to refresh.
     pg_hdl.setImage(img, autoLevels=autolevel, autoRange=do_autorange)
-    apply_zoom_limit(pg_hdl, img.shape)
 
     # Restore view range if we skipped auto-ranging
     if not do_autorange:
