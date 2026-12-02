@@ -11,10 +11,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -29,7 +29,7 @@ jobs:
 
       - name: Build executable
         run: |
-          pyinstaller --noconfirm --onefile --windowed --name pyxpcsviewer --icon icon.ico src/pyxpcsviewer/cli.py
+          pyinstaller --noconfirm --onefile --windowed --name pyxpcsviewer --icon icon.ico --copy-metadata xpcs-viewer src/pyxpcsviewer/cli.py
 
       - name: Smoke test executable
         run: |
@@ -40,20 +40,22 @@ jobs:
           Rename-Item dist\pyxpcsviewer.exe "pyxpcsviewer-${{ github.ref_name }}-windows.exe"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-exe
           path: dist/pyxpcsviewer-${{ github.ref_name }}-windows.exe
 
   build-appimage:
     name: Build Linux AppImage
-    runs-on: ubuntu-latest
+    # Pinned: an AppImage needs at least the glibc of the image it was built on,
+    # and ubuntu-latest moved to 26.04 in November 2026.
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -73,7 +75,7 @@ jobs:
 
       - name: Build onedir bundle
         run: |
-          pyinstaller --noconfirm --windowed --name pyxpcsviewer src/pyxpcsviewer/cli.py
+          pyinstaller --noconfirm --windowed --name pyxpcsviewer --copy-metadata xpcs-viewer src/pyxpcsviewer/cli.py
 
       - name: Smoke test bundle
         run: |
@@ -106,21 +108,21 @@ jobs:
           ARCH=x86_64 ./appimagetool --appimage-extract-and-run "$PWD/AppDir" "$PWD/pyxpcsviewer-${{ github.ref_name }}-x86_64.AppImage"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-appimage
           path: pyxpcsviewer-${{ github.ref_name }}-x86_64.AppImage
 
   build-macos-dmg:
     name: Build, sign, and notarize macOS DMG
-    runs-on: macos-14
+    runs-on: macos-15
     environment: macos-signing
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -187,6 +189,7 @@ jobs:
           pyinstaller --noconfirm --windowed --name pyxpcsviewer \
             --icon packaging/macos/icon.icns \
             --osx-bundle-identifier gov.anl.aps.pyxpcsviewer \
+            --copy-metadata xpcs-viewer \
             src/pyxpcsviewer/cli.py
 
       - name: Smoke test unsigned build
@@ -276,7 +279,7 @@ jobs:
           mv "dist/pyxpcsviewer.dmg" "dist/pyxpcsviewer-${{ github.ref_name }}-macos.dmg"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-dmg
           path: dist/pyxpcsviewer-${{ github.ref_name }}-macos.dmg
@@ -296,12 +299,12 @@ jobs:
       contents: write
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
       - name: Publish release with binaries
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             artifacts/windows-exe/*
