@@ -3,6 +3,7 @@
 """Console script for pyxpcsviewer."""
 
 import argparse
+import multiprocessing
 import re
 import sys
 
@@ -41,6 +42,13 @@ def main() -> int:
     Returns:
         Exit code for sys.exit().
     """
+    # In a packaged (PyInstaller) build a worker process, the fork server and
+    # the resource tracker are all started by running this executable again
+    # with arguments of their own. This call recognises those, runs them and
+    # exits; without it they would reach the argument parser below and fail.
+    # It does nothing in a normal Python installation.
+    multiprocessing.freeze_support()
+
     from pyxpcsviewer import __version__
     from pyxpcsviewer.gui.view.xpcs_viewer import main_gui
 
